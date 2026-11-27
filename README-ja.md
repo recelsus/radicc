@@ -84,50 +84,6 @@ img:
 
 ## Usage
 
-## Docker CLI
-
-ホストに FFmpeg ライブラリを入れられない環境では、`docker/Dockerfile.cli` の CLI 用イメージを使えます。
-
-GHCR のイメージを使う場合:
-
-```bash
-mkdir -p recordings
-docker compose -f docker/docker-compose.cli.yml run --rm \
-  radicc-cli rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000'
-```
-
-認証情報は環境変数から渡せます。
-
-```bash
-RADIKO_USER=you@example.com RADIKO_PASS=yourpassword \
-docker compose -f docker/docker-compose.cli.yml run --rm radicc-cli rec -i my-program
-```
-
-ローカルでビルドする場合:
-
-```bash
-docker build -f docker/Dockerfile.cli -t radicc-cli .
-mkdir -p recordings
-docker run --rm \
-  --user "$(id -u):$(id -g)" \
-  -e RADICC_DIR=/recordings \
-  -v "$PWD/recordings:/recordings" \
-  radicc-cli rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000'
-```
-
-番組設定を使う場合は、`.conf` があるディレクトリをコンテナ内の `/home/app/.config/radicc` にマウントします。`docker/docker-compose.cli.yml` はリポジトリ直下の `config/` と `recordings/` をマウントします。認証情報は環境変数で渡します。
-
-```bash
-docker run --rm \
-  --user "$(id -u):$(id -g)" \
-  -e HOME=/home/app \
-  -e XDG_CONFIG_HOME=/home/app/.config \
-  -e RADICC_DIR=/recordings \
-  -v "$PWD/config:/home/app/.config/radicc:ro" \
-  -v "$PWD/recordings:/recordings" \
-  radicc-cli rec -i my-program
-```
-
 ### `rec`
 
 通常

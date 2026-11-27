@@ -96,6 +96,8 @@ bool is_week_offset_outside_timefree_range(
 }
 
 ResolvedRecord resolve_record_command(const CommandOptions& options, int max_timefree_days) {
+  const int selectors = !options.target.empty() + !options.id.empty() + !options.url.empty();
+  if (selectors > 1) fail("Use only one of -t <name>, -i <id>, or --url.");
   if (options.weeks_back != 0 && (!is_valid_weeks_back(options.weeks_back) || !options.url.empty())) {
     fail("Week offsets must be -1w through -4w with -t or -i.");
   }

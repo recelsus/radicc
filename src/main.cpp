@@ -3,12 +3,28 @@
 #include "app/list_command.h"
 #include "app/record_command.h"
 #include "cli/arguments.h"
+#include "core/radiko_recorder.h"
 #include "version.h"
 
+#include <csignal>
+#include <exception>
 #include <iostream>
 #include <string>
 
 namespace {
+
+// Remove partial recordings, then terminate with the default action for the signal.
+extern "C" void handle_termination_signal(int signal_number) {
+  radicc::remove_pending_recordings();
+  std::signal(signal_number, SIG_DFL);
+  std::raise(signal_number);
+}
+
+void install_signal_handlers() {
+  for (const int signal_number : {SIGINT, SIGTERM, SIGHUP}) {
+    std::signal(signal_number, handle_termination_signal);
+  }
+}
 
 int print_missing_subcommand(const std::string& program_name) {
   std::cerr << "Subcommand is required. Use one of: rec, fetch, list.\n";
@@ -24,6 +40,7 @@ int print_missing_subcommand(const std::string& program_name) {
 
 int main(int argc, char* argv[]) {
   using namespace radicc;
+  install_signal_handlers();
   try {
     const std::string program_name = argc > 0 ? std::string(argv[0]) : std::string("radicc");
     if (argc < 2) return print_missing_subcommand(program_name);
@@ -51,6 +68,9 @@ int main(int argc, char* argv[]) {
     return run_record_command(options);
   } catch (const RadiccError& error) {
     std::cerr << "Error: " << error.what() << std::endl;
+    return 1;
+  } catch (const std::exception& error) {
+    std::cerr << "Unexpected error: " << error.what() << std::endl;
     return 1;
   }
 }

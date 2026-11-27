@@ -41,9 +41,10 @@ std::string find_element_text(const std::string& body, const std::string& name) 
   return decode_xml_entities(body.substr(content_start, value_end - content_start));
 }
 
-std::vector<ProgramEventInfo> fetch_programs(const std::string& url) {
+std::optional<std::vector<ProgramEventInfo>> fetch_programs(const std::string& url) {
   const auto xml = curl_get_text(url);
-  return xml ? parse_programs_from_xml(*xml) : std::vector<ProgramEventInfo>{};
+  if (!xml) return std::nullopt;
+  return parse_programs_from_xml(*xml);
 }
 
 }  // namespace
@@ -80,13 +81,14 @@ std::vector<ProgramEventInfo> parse_programs_from_xml(const std::string& xml) {
   return programs;
 }
 
-std::vector<ProgramEventInfo> fetch_daily_programs(const std::string& station_id, const std::string& yyyymmdd) {
-  if (station_id.empty() || !is_valid_date8(yyyymmdd)) return {};
+std::optional<std::vector<ProgramEventInfo>> fetch_daily_programs(
+    const std::string& station_id, const std::string& yyyymmdd) {
+  if (station_id.empty() || !is_valid_date8(yyyymmdd)) return std::nullopt;
   return fetch_programs("https://radiko.jp/v3/program/station/date/" + yyyymmdd + "/" + station_id + ".xml");
 }
 
-std::vector<ProgramEventInfo> fetch_weekly_programs(const std::string& station_id) {
-  if (station_id.empty()) return {};
+std::optional<std::vector<ProgramEventInfo>> fetch_weekly_programs(const std::string& station_id) {
+  if (station_id.empty()) return std::nullopt;
   return fetch_programs("https://radiko.jp/v3/program/station/weekly/" + station_id + ".xml");
 }
 

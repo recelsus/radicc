@@ -8,11 +8,18 @@ extern "C" {
 #include <libavutil/error.h>
 }
 
+#include <atomic>
+#include <cerrno>
+#include <climits>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <system_error>
-#include <vector>
+
+#include <fcntl.h>
+#include <signal.h>
 #include <unistd.h>
 
 namespace radicc {
@@ -38,25 +45,108 @@ using OutputPtr = std::unique_ptr<AVFormatContext, OutputDeleter>;
 using PacketPtr = std::unique_ptr<AVPacket, PacketDeleter>;
 using BsfPtr = std::unique_ptr<AVBSFContext, BsfDeleter>;
 
+// Temporary recordings that are still open, so that a signal handler can remove them.
+// Each slot is FREE, WRITING (path being stored) or READY; only READY paths are read
+// from the handler, which keeps remove_pending_recordings() async-signal-safe.
+constexpr int kSlotFree = 0;
+constexpr int kSlotWriting = 1;
+constexpr int kSlotReady = 2;
+struct PendingSlot {
+  std::atomic<int> state{kSlotFree};
+  char path[PATH_MAX] = {};
+};
+PendingSlot g_pending_slots[16];
+
+PendingSlot* register_pending(const std::string& path) {
+  if (path.size() >= PATH_MAX) return nullptr;
+  for (auto& slot : g_pending_slots) {
+    int expected = kSlotFree;
+    if (!slot.state.compare_exchange_strong(expected, kSlotWriting)) continue;
+    std::memcpy(slot.path, path.c_str(), path.size() + 1);
+    slot.state.store(kSlotReady);
+    return &slot;
+  }
+  return nullptr;
+}
+
+void unregister_pending(PendingSlot*& slot) {
+  if (slot) slot->state.store(kSlotFree);
+  slot = nullptr;
+}
+
+std::string random_suffix() {
+  static constexpr char kChars[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+  std::random_device device;
+  std::uniform_int_distribution<int> dist(0, static_cast<int>(sizeof(kChars) - 2));
+  std::string suffix;
+  for (int i = 0; i < 12; ++i) suffix.push_back(kChars[dist(device)]);
+  return suffix;
+}
+
+// Defer CLI termination signals while a temporary file and its cleanup slot change together.
+class ScopedTerminationSignalBlock {
+ public:
+  ScopedTerminationSignalBlock() {
+    sigset_t signals;
+    if (sigemptyset(&signals) != 0
+        || sigaddset(&signals, SIGINT) != 0
+        || sigaddset(&signals, SIGTERM) != 0
+        || sigaddset(&signals, SIGHUP) != 0) return;
+    active_ = sigprocmask(SIG_BLOCK, &signals, &previous_mask_) == 0;
+  }
+
+  ~ScopedTerminationSignalBlock() {
+    if (active_) sigprocmask(SIG_SETMASK, &previous_mask_, nullptr);
+  }
+
+  ScopedTerminationSignalBlock(const ScopedTerminationSignalBlock&) = delete;
+  ScopedTerminationSignalBlock& operator=(const ScopedTerminationSignalBlock&) = delete;
+
+  bool active() const { return active_; }
+
+ private:
+  sigset_t previous_mask_{};
+  bool active_ = false;
+};
+
+// A uniquely named file beside the destination. It is created with mode 0666 so the
+// process umask applies (mkstemp would force 0600), and removed unless committed.
 class TemporaryOutput {
  public:
   explicit TemporaryOutput(const std::string& target_path) {
     const auto parent = std::filesystem::path(target_path).parent_path();
-    const std::string pattern = ((parent.empty() ? std::filesystem::path(".") : parent)
-        / ".radicc-XXXXXX").string();
-    std::vector<char> buffer(pattern.begin(), pattern.end());
-    buffer.push_back('\0');
-    const int fd = mkstemp(buffer.data());
-    if (fd < 0) return;
-    close(fd);
-    path_ = buffer.data();
+    const auto directory = parent.empty() ? std::filesystem::path(".") : parent;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+      const std::string candidate = (directory / (".radicc-" + random_suffix() + ".m4a.part")).string();
+      path_ = candidate;
+      ScopedTerminationSignalBlock signal_block;
+      if (!signal_block.active()) {
+        path_.clear();
+        return;
+      }
+      const int fd = open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+      if (fd >= 0) {
+        close(fd);
+        slot_ = register_pending(path_);
+        if (!slot_) {
+          unlink(path_.c_str());
+          path_.clear();
+        }
+        return;
+      }
+      const int open_error = errno;
+      path_.clear();
+      if (open_error != EEXIST) return;
+    }
   }
 
   ~TemporaryOutput() {
+    ScopedTerminationSignalBlock signal_block;
     if (!path_.empty()) {
       std::error_code error;
       std::filesystem::remove(path_, error);
     }
+    unregister_pending(slot_);
   }
 
   TemporaryOutput(const TemporaryOutput&) = delete;
@@ -66,6 +156,11 @@ class TemporaryOutput {
   const std::string& path() const { return path_; }
 
   bool commit(const std::string& target_path) {
+    ScopedTerminationSignalBlock signal_block;
+    if (!signal_block.active()) {
+      std::cerr << "Error: Failed to block termination signals before moving the recording.\n";
+      return false;
+    }
     std::error_code error;
     std::filesystem::rename(path_, target_path, error);
     if (error) {
@@ -73,12 +168,14 @@ class TemporaryOutput {
                 << error.message() << std::endl;
       return false;
     }
+    unregister_pending(slot_);
     path_.clear();
     return true;
   }
 
  private:
   std::string path_;
+  PendingSlot* slot_ = nullptr;
 };
 
 std::string av_error_to_string(int errnum) {
@@ -332,6 +429,12 @@ bool record_source(
 }
 
 }  // namespace
+
+void remove_pending_recordings() noexcept {
+  for (auto& slot : g_pending_slots) {
+    if (slot.state.load() == kSlotReady) unlink(slot.path);
+  }
+}
 
 bool record_radiko(
     const RadikoStreamPlan& stream_plan,

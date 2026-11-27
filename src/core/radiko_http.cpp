@@ -1,5 +1,8 @@
 #include "core/radiko_http.h"
 
+#include <cerrno>
+
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -11,6 +14,23 @@ void close_pipe(int fds[2]) {
   close(fds[1]);
 }
 
+// Close-on-exec pipes stop concurrently spawned commands from inheriting each
+// other's pipe ends (which would delay EOF). dup2 in the child clears the flag.
+int make_pipe(int fds[2]) {
+#if defined(__linux__)
+  return pipe2(fds, O_CLOEXEC);
+#else
+  if (pipe(fds) != 0) return -1;
+  for (int i = 0; i < 2; ++i) {
+    if (fcntl(fds[i], F_SETFD, FD_CLOEXEC) != 0) {
+      close_pipe(fds);
+      return -1;
+    }
+  }
+  return 0;
+#endif
+}
+
 }  // namespace
 
 int run_command_capture(
@@ -19,8 +39,8 @@ int run_command_capture(
     const std::string& input) {
   int out_pipe[2];
   int in_pipe[2];
-  if (pipe(out_pipe) != 0) return -1;
-  if (pipe(in_pipe) != 0) {
+  if (make_pipe(out_pipe) != 0) return -1;
+  if (make_pipe(in_pipe) != 0) {
     close_pipe(out_pipe);
     return -1;
   }
@@ -51,6 +71,7 @@ int run_command_capture(
   // exits early cannot raise SIGPIPE here; the small input fits in the buffer.
   for (std::size_t written = 0; written < input.size();) {
     const ssize_t n = write(in_pipe[1], input.data() + written, input.size() - written);
+    if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
     written += static_cast<std::size_t>(n);
   }
@@ -58,14 +79,20 @@ int run_command_capture(
   close(out_pipe[1]);
 
   char buf[4096];
-  ssize_t n = 0;
-  while ((n = read(out_pipe[0], buf, sizeof(buf))) > 0) {
+  for (;;) {
+    const ssize_t n = read(out_pipe[0], buf, sizeof(buf));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
     output.append(buf, static_cast<size_t>(n));
   }
   close(out_pipe[0]);
 
   int status = 0;
-  if (waitpid(pid, &status, 0) < 0) return -1;
+  pid_t waited = 0;
+  do {
+    waited = waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (waited < 0) return -1;
   if (WIFEXITED(status)) return WEXITSTATUS(status);
   return -1;
 }

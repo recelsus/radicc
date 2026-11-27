@@ -246,6 +246,14 @@ void test_timefree_range() {
         != std::string::npos;
   }
   require(rejected_old_url);
+
+  radicc::CommandOptions ambiguous;
+  ambiguous.target = "Programme";
+  ambiguous.id = "programme";
+  require(throws_radicc_error([&] { radicc::resolve_record_command(ambiguous, 7); }));
+  ambiguous.id.clear();
+  ambiguous.url = "https://radiko.jp/#!/ts/JORF/20200101000000";
+  require(throws_radicc_error([&] { radicc::resolve_record_command(ambiguous, 7); }));
 }
 
 void test_timefree_entitlement_parsing() {

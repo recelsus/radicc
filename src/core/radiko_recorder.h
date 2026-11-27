@@ -18,4 +18,8 @@ bool record_radiko(
     const std::string& output_path,
     const RecordingMetadata& metadata);
 
+// Deletes temporary files of recordings still in progress. Async-signal-safe: call it
+// from a SIGINT/SIGTERM handler before the process exits so no partial file is left.
+void remove_pending_recordings() noexcept;
+
 } // namespace radicc

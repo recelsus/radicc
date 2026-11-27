@@ -38,13 +38,3 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
-
-  docker-cli-build:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Build CLI image
-        run: docker build -f docker/Dockerfile.cli -t radicc-cli:ci .

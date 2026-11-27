@@ -90,50 +90,6 @@ The configured `dir`, when present, is appended as a subdirectory. The default f
 
 ## Subcommands
 
-## Docker CLI
-
-Use the CLI image when the host cannot install FFmpeg libraries. It uses `docker/Dockerfile.cli`.
-
-Using the GHCR image:
-
-```bash
-mkdir -p recordings
-docker compose -f docker/docker-compose.cli.yml run --rm \
-  radicc-cli rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000'
-```
-
-Pass credentials through environment variables:
-
-```bash
-RADIKO_USER=you@example.com RADIKO_PASS=yourpassword \
-docker compose -f docker/docker-compose.cli.yml run --rm radicc-cli rec -i my-program
-```
-
-Building locally:
-
-```bash
-docker build -f docker/Dockerfile.cli -t radicc-cli .
-mkdir -p recordings
-docker run --rm \
-  --user "$(id -u):$(id -g)" \
-  -e RADICC_DIR=/recordings \
-  -v "$PWD/recordings:/recordings" \
-  radicc-cli rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000'
-```
-
-If you use programme files, mount the directory containing `.conf` files at `/home/app/.config/radicc` in the container. `docker/docker-compose.cli.yml` mounts the repository's `config/` and `recordings/` directories by default. Pass credentials with environment variables.
-
-```bash
-docker run --rm \
-  --user "$(id -u):$(id -g)" \
-  -e HOME=/home/app \
-  -e XDG_CONFIG_HOME=/home/app/.config \
-  -e RADICC_DIR=/recordings \
-  -v "$PWD/config:/home/app/.config/radicc:ro" \
-  -v "$PWD/recordings:/recordings" \
-  radicc-cli rec -i my-program
-```
-
 ### `rec`
 
 Record a programme from a `.conf` file or a Radiko timeshift URL.
