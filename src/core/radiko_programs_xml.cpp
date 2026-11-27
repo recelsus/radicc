@@ -1,7 +1,8 @@
 #include "core/radiko_programs_xml.h"
 
-#include "app/common.h"
 #include "core/radiko_http.h"
+#include "utils/date.h"
+#include "utils/text.h"
 
 #include <cctype>
 #include <optional>
@@ -40,12 +41,12 @@ std::string find_element_text(const std::string& body, const std::string& name) 
   return decode_xml_entities(body.substr(content_start, value_end - content_start));
 }
 
-}  // namespace
-
-std::string fetch_programs_xml(const std::string& url) {
-  auto result = curl_get_text(url);
-  return result ? *result : std::string();
+std::vector<ProgramEventInfo> fetch_programs(const std::string& url) {
+  const auto xml = curl_get_text(url);
+  return xml ? parse_programs_from_xml(*xml) : std::vector<ProgramEventInfo>{};
 }
+
+}  // namespace
 
 std::vector<ProgramEventInfo> parse_programs_from_xml(const std::string& xml) {
   std::vector<ProgramEventInfo> programs;
@@ -72,23 +73,30 @@ std::vector<ProgramEventInfo> parse_programs_from_xml(const std::string& xml) {
     info.to = *to;
     info.title = find_element_text(body, "title");
     info.pfm = find_element_text(body, "pfm");
-    info.img = info.image_url = find_element_text(body, "img");
+    info.image_url = find_element_text(body, "img");
     programs.push_back(std::move(info));
     position = close_start + 7;
   }
   return programs;
 }
 
+std::vector<ProgramEventInfo> fetch_daily_programs(const std::string& station_id, const std::string& yyyymmdd) {
+  if (station_id.empty() || !is_valid_date8(yyyymmdd)) return {};
+  return fetch_programs("https://radiko.jp/v3/program/station/date/" + yyyymmdd + "/" + station_id + ".xml");
+}
+
+std::vector<ProgramEventInfo> fetch_weekly_programs(const std::string& station_id) {
+  if (station_id.empty()) return {};
+  return fetch_programs("https://radiko.jp/v3/program/station/weekly/" + station_id + ".xml");
+}
+
 void fill_program_image_from_event_page(ProgramEventInfo& info) {
-  if (!info.img.empty()) {
-    info.image_url = info.img;
-    return;
-  }
-  const std::string html = fetch_programs_xml(info.event_url);
-  if (html.empty()) return;
+  if (!info.image_url.empty() || info.event_url.empty()) return;
+  const auto html = curl_get_text(info.event_url);
+  if (!html) return;
+  static const std::regex img_re(R"(<img[^>]+src=\"([^\"]+)\")");
   std::smatch m;
-  std::regex img_re(R"(<img[^>]+src=\"([^\"]+)\")");
-  if (std::regex_search(html, m, img_re)) info.image_url = m[1].str();
+  if (std::regex_search(*html, m, img_re)) info.image_url = m[1].str();
 }
 
 }  // namespace radicc

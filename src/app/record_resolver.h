@@ -2,7 +2,6 @@
 
 #include "app/command_options.h"
 
-#include <array>
 #include <ctime>
 #include <string>
 
@@ -14,11 +13,10 @@ struct ResolvedRecord {
   std::string pfm;
   std::string image_url;
   std::string dir_name;
-  std::array<std::string, 3> datetime = {"", "", ""};
-  int duration = 0;
+  std::string ft;    // broadcast start, YYYYMMDDHHMMSS (JST)
+  std::string to;    // broadcast end,   YYYYMMDDHHMMSS (JST)
+  int duration = 0;  // minutes
   int date_offset = 0;
-  bool json_output = false;
-  bool fetch_only = false;
 };
 
 ResolvedRecord resolve_record_command(const CommandOptions& options, int max_timefree_days);

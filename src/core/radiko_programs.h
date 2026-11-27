@@ -1,33 +1,26 @@
 #pragma once
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace radicc {
 
-// Fetches program URL for given station and date by matching exact title.
-// Returns mobile events URL like: https://radiko.jp/mobile/events/<programId>
-std::optional<std::string> find_program_event_url(
-    const std::string& station_id,
-    const std::string& yyyymmdd,
-    const std::string& title);
-
-// Extended info: returns pair (event_url, image_url). Either may be empty.
 struct ProgramEventInfo {
   std::string event_url;
   std::string image_url;
-  std::string ft;   // start datetime yyyymmddHHMMSS
-  std::string to;   // end   datetime yyyymmddHHMMSS
-  std::string pfm;  // performer/personality
-  std::string img;  // image from XML if present
-  std::string title; // program title (from XML)
+  std::string ft;     // start datetime yyyymmddHHMMSS
+  std::string to;     // end   datetime yyyymmddHHMMSS
+  std::string pfm;    // performer/personality
+  std::string title;  // program title (from XML)
 };
-std::optional<ProgramEventInfo> find_program_event_info(
-    const std::string& station_id,
-    const std::string& yyyymmdd,
-    const std::string& title);
 
-// Nearest program from weekly XML by exact title, preferring past programs (to <= now).
+constexpr int kMaxWeeksBack = 4;
+bool is_valid_weeks_back(int weeks_back);
+// Unix time `weeks_back` weeks before `latest_ft`, or -1 when either argument is invalid.
+std::int64_t weeks_before_unixtime(const std::string& latest_ft, int weeks_back);
+
+// Latest completed programme in the weekly schedule with an exact title match.
 std::optional<ProgramEventInfo> find_nearest_weekly_program_info(
     const std::string& station_id,
     const std::string& title);
@@ -44,7 +37,7 @@ std::optional<ProgramEventInfo> find_program_weeks_before(
     const std::string& latest_ft,
     int weeks_back);
 
-// Exact match by station_id and ft on weekly XML.
+// Exact match by station_id and ft (daily schedules first, then weekly).
 std::optional<ProgramEventInfo> find_program_by_station_ft(
     const std::string& station_id,
     const std::string& ft);

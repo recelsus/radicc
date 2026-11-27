@@ -1,5 +1,5 @@
 #include "app/command_options.h"
-#include "app/common.h"
+#include "utils/error.h"
 #include "app/list_command.h"
 #include "app/record_command.h"
 #include "cli/arguments.h"

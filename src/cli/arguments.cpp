@@ -1,7 +1,11 @@
 #include "cli/arguments.h"
+
+#include "utils/error.h"
+
+#include <charconv>
 #include <cstdlib>
-#include <exception>
 #include <iostream>
+#include <system_error>
 
 namespace radicc {
 
@@ -88,54 +92,60 @@ void parse_arguments(
     char* argv[],
     int start_index,
     CommandOptions& options) {
+  const bool is_list = command == "list";
   for (int i = start_index; i < argc; ++i) {
-    std::string arg = argv[i];
+    const std::string arg = argv[i];
+    const auto next_value = [&]() -> std::string {
+      if (i + 1 >= argc) fail("Option " + arg + " requires a value.");
+      return argv[++i];
+    };
+    const auto require_command = [&](bool allowed) {
+      if (!allowed) fail("Option " + arg + " cannot be used with " + command + ". Try --help for usage.");
+    };
+
     if (arg == "--help" || arg == "-h") {
       show_usage(program_name, command);
       std::exit(0);
-    } else if ((arg == "--target" || arg == "-t") && i + 1 < argc) {
-      options.target = argv[++i];
-    } else if ((arg == "--url" || arg == "-u") && i + 1 < argc) {
-      options.url = argv[++i];
-    } else if (arg == "--station-id" && i + 1 < argc) {
-      options.station_id = argv[++i];
-    } else if (arg == "--date" && i + 1 < argc) {
-      options.date = argv[++i];
-    } else if ((arg == "--id" || arg == "-i") && i + 1 < argc) {
-      options.id = argv[++i];
-    } else if (arg == "--date-offset" && i + 1 < argc) {
-      try {
-        options.date_offset = std::stoi(argv[++i]);
-        options.date_offset_set = true;
-      } catch (const std::exception&) {
-        std::cerr << "Invalid date offset: " << argv[i] << std::endl;
-        std::exit(1);
-      }
-      if (options.date_offset < 0) {
-        std::cerr << "Date offset must be 0 or greater." << std::endl;
-        std::exit(1);
-      }
-    } else if ((arg == "--output" || arg == "-o") && i + 1 < argc) {
-      options.output = argv[++i];
-    } else if ((arg == "--filename" || arg == "-f") && i + 1 < argc) {
-      options.filename = argv[++i];
-    } else if (arg == "-1w" || arg == "-2w" || arg == "-3w" || arg == "-4w") {
-      if (command == "list" || options.weeks_back != 0) {
-        std::cerr << "Only one week offset can be used with rec or fetch." << std::endl;
-        std::exit(1);
-      }
-      options.weeks_back = arg[1] - '0';
     } else if (arg == "--json") {
       options.json_output = true;
+    } else if (arg == "--station-id") {
+      require_command(is_list);
+      options.station_id = next_value();
+    } else if (arg == "--date") {
+      require_command(is_list);
+      options.date = next_value();
+    } else if (arg == "--target" || arg == "-t") {
+      require_command(!is_list);
+      options.target = next_value();
+    } else if (arg == "--id" || arg == "-i") {
+      require_command(!is_list);
+      options.id = next_value();
+    } else if (arg == "--url" || arg == "-u") {
+      require_command(!is_list);
+      options.url = next_value();
+    } else if (arg == "--output" || arg == "-o") {
+      require_command(!is_list);
+      options.output = next_value();
+    } else if (arg == "--filename" || arg == "-f") {
+      require_command(!is_list);
+      options.filename = next_value();
+    } else if (arg == "--date-offset") {
+      require_command(!is_list);
+      const std::string value = next_value();
+      int offset = 0;
+      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), offset);
+      if (error != std::errc{} || end != value.data() + value.size() || offset < 0) {
+        fail("Date offset must be an integer of 0 or greater: " + value);
+      }
+      options.date_offset = offset;
+      options.date_offset_set = true;
+    } else if (arg == "-1w" || arg == "-2w" || arg == "-3w" || arg == "-4w") {
+      require_command(!is_list);
+      if (options.weeks_back != 0) fail("Only one week offset can be used.");
+      options.weeks_back = arg[1] - '0';
     } else {
-      std::cerr << "Invalid argument: " << arg << std::endl;
-      std::cerr << "Try --help for usage." << std::endl;
-      std::exit(1);
+      fail("Invalid argument: " + arg + ". Try --help for usage.");
     }
-  }
-  if (options.weeks_back != 0 && !options.url.empty()) {
-    std::cerr << "Week offsets require -t or -i, not --url." << std::endl;
-    std::exit(1);
   }
 }
 

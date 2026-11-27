@@ -1,14 +1,21 @@
-#include "app/common.h"
 #include "app/output_path.h"
 #include "app/record_resolver.h"
 #include "core/program_config.h"
 #include "core/radiko_auth.h"
 #include "core/radiko_programs.h"
+#include "core/radiko_recorder.h"
+#include "core/url_parser.h"
 #include "utils/date.h"
+#include "utils/error.h"
+#include "utils/text.h"
 
-#include <array>
+#ifdef RADICC_TEST_CLI
+#include "cli/arguments.h"
+#endif
+
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -20,6 +27,37 @@ void require(bool condition) {
   if (!condition) throw std::runtime_error("test assertion failed");
 }
 
+bool throws_radicc_error(const std::function<void()>& action) {
+  try {
+    action();
+  } catch (const radicc::RadiccError&) {
+    return true;
+  }
+  return false;
+}
+
+void test_date_arithmetic() {
+  // Pure JST arithmetic: independent of the process time zone and DST.
+  require(radicc::minutes_between("20261025000000", "20261025050000") == 300);
+  require(radicc::minutes_between("20260329003000", "20260329013000") == 60);
+  require(radicc::minutes_between("20260101010000", "20260101000000") == 0);
+  require(radicc::from_unixtime_jst(radicc::to_unixtime_jst("20240229235959")) == "20240229235959");
+  require(radicc::shift_date8("20260301", -1) == "20260228");
+  require(radicc::shift_date8("20261231", 1) == "20270101");
+  require(radicc::is_valid_date8("20240229"));
+  require(!radicc::is_valid_date8("20260230"));
+  require(!radicc::is_valid_date8("2026013a"));
+  require(radicc::time_hhmm("20260101053000") == "05:30");
+}
+
+void test_timefree_url() {
+  const auto parsed = radicc::parse_radiko_url("https://radiko.jp/#!/ts/FMO/20250920140000");
+  require(parsed && parsed->station_id == "FMO" && parsed->ft == "20250920140000");
+  require(!radicc::parse_radiko_url("https://radiko.jp/#!/live/FMO"));
+  require(radicc::build_timefree_url("FMO", "20250920140000") == "https://radiko.jp/#!/ts/FMO/20250920140000");
+  require(radicc::build_timefree_url("", "20250920140000").empty());
+}
+
 void test_decode_xml_entities() {
   require(radicc::decode_xml_entities("モーニング娘。&apos;26") == "モーニング娘。'26");
   require(radicc::decode_xml_entities("&quot;A&amp;B&quot;") == "\"A&B\"");
@@ -27,14 +65,14 @@ void test_decode_xml_entities() {
 }
 
 void test_output_path_sanitizes_generated_names() {
-  const std::array<std::string, 3> datetime = {"2026", "0710", "210000"};
+  const std::string ft = "20260710210000";
   const auto paths = radicc::resolve_output_paths(
       "/recordings/",
       "",
       "",
       "A/B:C*?\"<>|.",
       "Dir/Name:",
-      datetime,
+      ft,
       0);
 
   require(paths.filename == "ABC-20260710.m4a");
@@ -43,51 +81,81 @@ void test_output_path_sanitizes_generated_names() {
 }
 
 void test_output_path_keeps_apostrophe() {
-  const std::array<std::string, 3> datetime = {"2026", "0710", "210000"};
+  const std::string ft = "20260710210000";
   const auto paths = radicc::resolve_output_paths(
       "/recordings/",
       "",
       "",
       "モーニング娘。'26井上春華のはるさんち",
       "井上春華のはるさんち",
-      datetime,
+      ft,
       0);
 
   require(paths.filename == "モーニング娘。'26井上春華のはるさんち-20260710.m4a");
 }
 
 void test_output_path_date_offset() {
-  const std::array<std::string, 3> datetime = {"2026", "0711", "003000"};
+  const std::string ft = "20260711003000";
   const auto paths = radicc::resolve_output_paths(
       "/recordings/",
       "",
       "",
       "宮本佳林の雑談ラジオ",
       "",
-      datetime,
+      ft,
       1);
 
   require(paths.filename == "宮本佳林の雑談ラジオ-20260710.m4a");
+
+  const auto month_boundary = radicc::resolve_output_paths(
+      "/recordings/", "", "", "Programme", "", "20260301003000", 1);
+  require(month_boundary.filename == "Programme-20260228.m4a");
+  require(month_boundary.directory_path == "/recordings/");
 }
 
 void test_separate_output_dir_and_filename() {
-  const std::array<std::string, 3> datetime = {"2026", "0711", "003000"};
+  const std::string ft = "20260711003000";
   const auto paths = radicc::resolve_output_paths(
-      "/recordings/", "archive", "guest.m4a", "Programme", "Weekly", datetime, 1);
+      "/recordings/", "archive", "guest.m4a", "Programme", "Weekly", ft, 1);
   require(paths.output_path == "archive/Weekly/guest.m4a");
   require(paths.filename == "guest.m4a");
 
   const auto added_extension = radicc::resolve_output_paths(
-      "/recordings/", "", "guest", "Programme", "", datetime, 1);
+      "/recordings/", "", "guest", "Programme", "", ft, 1);
   require(added_extension.output_path == "/recordings/guest.m4a");
 
-  bool rejected_path = false;
-  try {
-    radicc::resolve_output_paths("./", "", "archive/guest.m4a", "Programme", "", datetime, 0);
-  } catch (const radicc::RadiccError&) {
-    rejected_path = true;
+  require(throws_radicc_error([&] {
+    radicc::resolve_output_paths("./", "", "archive/guest.m4a", "Programme", "", ft, 0);
+  }));
+  require(throws_radicc_error([&] {
+    radicc::resolve_output_paths("./", "", "guest.mp3", "Programme", "", ft, 0);
+  }));
+}
+
+void test_failed_recording_preserves_output() {
+  const auto output_dir = std::filesystem::temp_directory_path()
+      / ("radicc-record-test-" + std::to_string(std::random_device{}()));
+  std::filesystem::create_directory(output_dir);
+  const auto output_path = output_dir / "existing.m4a";
+  std::ofstream(output_path) << "original";
+
+  radicc::RadikoStreamPlan plan;
+  radicc::RadikoStreamSource source;
+  source.chunks.push_back({(output_dir / "missing.aac").string(), 1});
+  plan.sources.push_back(std::move(source));
+  require(!radicc::record_radiko(plan, output_path.string(), {}));
+
+  std::ifstream saved(output_path);
+  std::string content;
+  saved >> content;
+  require(content == "original");
+  std::size_t entry_count = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(output_dir)) {
+    (void)entry;
+    ++entry_count;
   }
-  require(rejected_path);
+  require(entry_count == 1);
+  std::filesystem::remove_all(output_dir);
 }
 
 void test_program_configs() {
@@ -156,6 +224,10 @@ void test_week_offset_selection() {
       programs, "Weekly Show", "20261127180000", 4);
   require(four_weeks && four_weeks->ft == "20261030180000");
   require(!radicc::select_program_weeks_before(programs, "Weekly Show", "20261127180000", 5));
+  require(radicc::weeks_before_unixtime("20261127180000", 1)
+      == radicc::to_unixtime_jst("20261120180000"));
+  require(radicc::weeks_before_unixtime("20261127180000", 0) < 0);
+  require(radicc::weeks_before_unixtime("invalid", 1) < 0);
 }
 
 void test_timefree_range() {
@@ -185,6 +257,8 @@ void test_timefree_entitlement_parsing() {
   require(radicc::parse_timefree30_check_response("{\"status\":200,\"timefreeplus\":false}") == false);
   require(!radicc::parse_timefree30_check_response("{\"status\":\"400\",\"timefreeplus\":true}")
       .has_value());
+  require(!radicc::parse_timefree30_check_response("{\"status\":2000,\"timefreeplus\":true}")
+      .has_value());
   const auto login = radicc::parse_radiko_login_response(
       "{\"radiko_session\": \"test-session\", \"areafree\": true, \"timefreeplus\": true}");
   require(login && login->session_id == "test-session");
@@ -192,17 +266,50 @@ void test_timefree_entitlement_parsing() {
   require(login->has_timefree30 == true);
 }
 
+#ifdef RADICC_TEST_CLI
+radicc::CommandOptions parse(const std::string& command, std::vector<std::string> args) {
+  args.insert(args.begin(), {"radicc", command});
+  std::vector<char*> argv;
+  for (auto& arg : args) argv.push_back(arg.data());
+  radicc::CommandOptions options;
+  radicc::parse_arguments("radicc", command, static_cast<int>(argv.size()), argv.data(), 2, options);
+  return options;
+}
+
+void test_arguments() {
+  const auto rec = parse("rec", {"-i", "one", "-2w", "--date-offset", "1", "--json"});
+  require(rec.id == "one" && rec.weeks_back == 2 && rec.date_offset == 1 && rec.date_offset_set && rec.json_output);
+  const auto list = parse("list", {"--station-id", "JORF", "--date", "20260322"});
+  require(list.station_id == "JORF" && list.date == "20260322");
+
+  require(throws_radicc_error([] { parse("rec", {"-i"}); }));
+  require(throws_radicc_error([] { parse("rec", {"--date-offset", "-1"}); }));
+  require(throws_radicc_error([] { parse("rec", {"--date-offset", "1x"}); }));
+  require(throws_radicc_error([] { parse("rec", {"-1w", "-2w"}); }));
+  require(throws_radicc_error([] { parse("rec", {"--station-id", "JORF"}); }));
+  require(throws_radicc_error([] { parse("list", {"-t", "Programme"}); }));
+  require(throws_radicc_error([] { parse("list", {"-1w"}); }));
+  require(throws_radicc_error([] { parse("fetch", {"--bogus"}); }));
+}
+#endif
+
 }  // namespace
 
 int main() {
+  test_date_arithmetic();
+  test_timefree_url();
   test_decode_xml_entities();
   test_output_path_sanitizes_generated_names();
   test_output_path_keeps_apostrophe();
   test_output_path_date_offset();
   test_separate_output_dir_and_filename();
+  test_failed_recording_preserves_output();
   test_program_configs();
   test_week_offset_selection();
   test_timefree_range();
   test_timefree_entitlement_parsing();
+#ifdef RADICC_TEST_CLI
+  test_arguments();
+#endif
   return 0;
 }

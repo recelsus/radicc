@@ -1,334 +1,370 @@
 #include "core/radiko_recorder.h"
-#ifdef USE_LIBAV
+
 extern "C" {
-#include <libavformat/avformat.h>
-#include <libavformat/avio.h>
 #include <libavcodec/avcodec.h>
 #include <libavcodec/bsf.h>
-#include <libavutil/avutil.h>
-#include <libavutil/opt.h>
+#include <libavformat/avformat.h>
 #include <libavutil/dict.h>
 #include <libavutil/error.h>
 }
-#endif
+
+#include <filesystem>
 #include <iostream>
-#include <sys/stat.h>
+#include <memory>
+#include <system_error>
+#include <vector>
+#include <unistd.h>
 
 namespace radicc {
+namespace {
 
-static std::string av_error_to_string(int errnum) {
+struct InputDeleter {
+  void operator()(AVFormatContext* context) const { avformat_close_input(&context); }
+};
+struct OutputDeleter {
+  void operator()(AVFormatContext* context) const {
+    if (context->pb && !(context->oformat->flags & AVFMT_NOFILE)) avio_closep(&context->pb);
+    avformat_free_context(context);
+  }
+};
+struct PacketDeleter {
+  void operator()(AVPacket* packet) const { av_packet_free(&packet); }
+};
+struct BsfDeleter {
+  void operator()(AVBSFContext* bsf) const { av_bsf_free(&bsf); }
+};
+using InputPtr = std::unique_ptr<AVFormatContext, InputDeleter>;
+using OutputPtr = std::unique_ptr<AVFormatContext, OutputDeleter>;
+using PacketPtr = std::unique_ptr<AVPacket, PacketDeleter>;
+using BsfPtr = std::unique_ptr<AVBSFContext, BsfDeleter>;
+
+class TemporaryOutput {
+ public:
+  explicit TemporaryOutput(const std::string& target_path) {
+    const auto parent = std::filesystem::path(target_path).parent_path();
+    const std::string pattern = ((parent.empty() ? std::filesystem::path(".") : parent)
+        / ".radicc-XXXXXX").string();
+    std::vector<char> buffer(pattern.begin(), pattern.end());
+    buffer.push_back('\0');
+    const int fd = mkstemp(buffer.data());
+    if (fd < 0) return;
+    close(fd);
+    path_ = buffer.data();
+  }
+
+  ~TemporaryOutput() {
+    if (!path_.empty()) {
+      std::error_code error;
+      std::filesystem::remove(path_, error);
+    }
+  }
+
+  TemporaryOutput(const TemporaryOutput&) = delete;
+  TemporaryOutput& operator=(const TemporaryOutput&) = delete;
+
+  bool valid() const { return !path_.empty(); }
+  const std::string& path() const { return path_; }
+
+  bool commit(const std::string& target_path) {
+    std::error_code error;
+    std::filesystem::rename(path_, target_path, error);
+    if (error) {
+      std::cerr << "Error: Failed to move recording to " << target_path << ": "
+                << error.message() << std::endl;
+      return false;
+    }
+    path_.clear();
+    return true;
+  }
+
+ private:
+  std::string path_;
+};
+
+std::string av_error_to_string(int errnum) {
   char buf[AV_ERROR_MAX_STRING_SIZE] = {0};
   return av_make_error_string(buf, sizeof(buf), errnum);
 }
 
-static int find_audio_stream_index(AVFormatContext* input) {
+bool log_failure(const std::string& message) {
+  std::cerr << "libav: " << message << "\n";
+  return false;
+}
+
+bool log_failure(const std::string& message, int errnum) {
+  return log_failure(message + ": " + av_error_to_string(errnum));
+}
+
+int find_stream_index(const AVFormatContext* input, AVMediaType type) {
   for (unsigned i = 0; i < input->nb_streams; ++i) {
-    if (input->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) return static_cast<int>(i);
+    if (input->streams[i]->codecpar->codec_type == type) return static_cast<int>(i);
   }
   return -1;
 }
 
-static bool mkdir_p(const std::string& path, mode_t mode = 0755) {
-  struct stat st; if (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return true;
-  size_t pos = path.find_last_of('/');
-  if (pos != std::string::npos) {
-    std::string parent = path.substr(0, pos);
-    if (!parent.empty() && !mkdir_p(parent, mode)) return false;
-  }
-  if (mkdir(path.c_str(), mode) != 0) {
-    if (errno != EEXIST) { std::cerr << "Error: Failed to create directory " << path << ": " << strerror(errno) << std::endl; return false; }
-  }
-  return true;
+// avformat_open_input frees the context and leaves it null on failure.
+int open_input(InputPtr& input, const std::string& url, AVDictionary** options) {
+  AVFormatContext* raw = nullptr;
+  const int rc = avformat_open_input(&raw, url.c_str(), nullptr, options);
+  input.reset(raw);
+  return rc;
 }
 
-bool record_radiko(const RadikoStreamPlan& stream_plan, const std::string& filename,
-                  const std::string& pfm, const std::string& album_title,
-                  const std::string& dir_name, const std::string& outputDir,
-                  const std::string& image_url) {
-  // Build final output path and ensure parent directory exists
-  std::string outputPath = dir_name.empty() ? (outputDir + filename)
-                                            : (outputDir + dir_name + "/" + filename);
-  {
-    size_t pos = outputPath.find_last_of('/');
-    if (pos != std::string::npos) {
-      std::string parent = outputPath.substr(0, pos);
-      if (!mkdir_p(parent, 0755)) {
-        std::cerr << "Error: Failed to create directory " << parent << std::endl;
-        return false;
+// Writes the audio of successive chunks into one m4a with continuous timestamps.
+class AudioRemuxer {
+ public:
+  AudioRemuxer(std::string output_path, const RecordingMetadata& metadata)
+      : output_path_(std::move(output_path)), metadata_(metadata) {}
+
+  bool write_chunk(AVFormatContext* input, int audio_index, std::size_t chunk_index) {
+    const AVStream* in_audio = input->streams[audio_index];
+    if (!output_ && !open(in_audio)) return false;
+
+    PacketPtr packet(av_packet_alloc());
+    PacketPtr filtered(bsf_ ? av_packet_alloc() : nullptr);
+    if (!packet || (bsf_ && !filtered)) {
+      return log_failure("packet allocation failed on chunk " + std::to_string(chunk_index));
+    }
+
+    int rc = 0;
+    while ((rc = av_read_frame(input, packet.get())) >= 0) {
+      if (packet->stream_index != audio_index) {
+        av_packet_unref(packet.get());
+        continue;
       }
+      if (!bsf_) {
+        const int write_rc = write_packet(packet.get(), in_audio);
+        av_packet_unref(packet.get());
+        if (write_rc < 0) return log_failure("packet write failed on chunk " + std::to_string(chunk_index));
+        continue;
+      }
+      if (av_bsf_send_packet(bsf_.get(), packet.get()) == 0) {
+        while (av_bsf_receive_packet(bsf_.get(), filtered.get()) == 0) {
+          const int write_rc = write_packet(filtered.get(), in_audio);
+          av_packet_unref(filtered.get());
+          if (write_rc < 0) {
+            return log_failure("filtered packet write failed on chunk " + std::to_string(chunk_index));
+          }
+        }
+      }
+      av_packet_unref(packet.get());
+    }
+    if (rc != AVERROR_EOF) return log_failure("av_read_frame failed on chunk " + std::to_string(chunk_index), rc);
+    return true;
+  }
+
+  bool finish() {
+    if (!output_ || !wrote_packets_) return log_failure("source produced no writable audio packets");
+    const int rc = av_write_trailer(output_.get());
+    if (rc < 0) return log_failure("av_write_trailer failed", rc);
+    return true;
+  }
+
+ private:
+  bool open(const AVStream* in_audio) {
+    bool image_added = false;
+    if (open_output(in_audio, true, image_added)) return true;
+    if (!image_added) return false;
+
+    std::cerr << "libav: cover image failed; retrying with audio only\n";
+    output_.reset();
+    bsf_.reset();
+    out_audio_ = nullptr;
+    next_audio_ts_ = 0;
+    wrote_packets_ = false;
+    bool unused_image_added = false;
+    return open_output(in_audio, false, unused_image_added);
+  }
+
+  bool open_output(const AVStream* in_audio, bool include_image, bool& image_added) {
+    AVFormatContext* raw = nullptr;
+    int rc = avformat_alloc_output_context2(&raw, nullptr, "mp4", output_path_.c_str());
+    if (rc < 0) return log_failure("avformat_alloc_output_context2 failed", rc);
+    output_.reset(raw);
+
+    out_audio_ = avformat_new_stream(raw, nullptr);
+    if (!out_audio_) return log_failure("avformat_new_stream (audio) returned null");
+    rc = avcodec_parameters_copy(out_audio_->codecpar, in_audio->codecpar);
+    if (rc < 0) return log_failure("avcodec_parameters_copy failed", rc);
+    out_audio_->codecpar->codec_tag = 0;
+    out_audio_->time_base = in_audio->time_base;
+
+    int image_index = -1;
+    int out_image_index = -1;
+    InputPtr image;
+    if (include_image) {
+      image = open_cover_image(image_index, out_image_index);
+      image_added = static_cast<bool>(image);
+    }
+    init_aac_filter(in_audio);
+
+    if (!metadata_.artist.empty()) av_dict_set(&raw->metadata, "artist", metadata_.artist.c_str(), 0);
+    if (!metadata_.album.empty()) av_dict_set(&raw->metadata, "album", metadata_.album.c_str(), 0);
+
+    if (!(raw->oformat->flags & AVFMT_NOFILE)) {
+      rc = avio_open(&raw->pb, output_path_.c_str(), AVIO_FLAG_WRITE);
+      if (rc < 0) return log_failure("avio_open failed for " + output_path_, rc);
+    }
+    rc = avformat_write_header(raw, nullptr);
+    if (rc < 0) return log_failure("avformat_write_header failed", rc);
+
+    if (image && !write_cover_image(image.get(), image_index, out_image_index)) return false;
+    return true;
+  }
+
+  // Adds an attached_pic stream when the image can be read. Failures are non-fatal.
+  InputPtr open_cover_image(int& image_index, int& out_image_index) {
+    if (metadata_.image_url.empty()) return {};
+    InputPtr image;
+    const int rc = open_input(image, metadata_.image_url, nullptr);
+    if (rc < 0) {
+      std::cerr << "libav: avformat_open_input(image) failed: " << av_error_to_string(rc) << " (non-fatal)\n";
+      return {};
+    }
+    if (avformat_find_stream_info(image.get(), nullptr) < 0) return {};
+    image_index = find_stream_index(image.get(), AVMEDIA_TYPE_VIDEO);
+    if (image_index < 0) return {};
+
+    AVCodecParameters* copied = avcodec_parameters_alloc();
+    if (!copied) return {};
+    if (avcodec_parameters_copy(copied, image->streams[image_index]->codecpar) < 0) {
+      avcodec_parameters_free(&copied);
+      return {};
+    }
+    AVStream* out_image = avformat_new_stream(output_.get(), nullptr);
+    if (!out_image) {
+      avcodec_parameters_free(&copied);
+      return {};
+    }
+    avcodec_parameters_free(&out_image->codecpar);
+    out_image->codecpar = copied;
+    out_image->codecpar->codec_tag = 0;
+    out_image->disposition |= AV_DISPOSITION_ATTACHED_PIC;
+    out_image_index = out_image->index;
+    return image;
+  }
+
+  bool write_cover_image(AVFormatContext* image, int image_index, int out_image_index) {
+    PacketPtr packet(av_packet_alloc());
+    if (!packet) return false;
+    while (av_read_frame(image, packet.get()) >= 0) {
+      const bool is_image = packet->stream_index == image_index;
+      if (is_image) {
+        packet->stream_index = out_image_index;
+        return av_interleaved_write_frame(output_.get(), packet.get()) >= 0;
+      }
+      av_packet_unref(packet.get());
+    }
+    return false;
+  }
+
+  void init_aac_filter(const AVStream* in_audio) {
+    if (in_audio->codecpar->codec_id != AV_CODEC_ID_AAC) return;
+    const AVBitStreamFilter* filter = av_bsf_get_by_name("aac_adtstoasc");
+    AVBSFContext* raw = nullptr;
+    if (!filter || av_bsf_alloc(filter, &raw) != 0) return;
+    BsfPtr bsf(raw);
+    avcodec_parameters_copy(bsf->par_in, in_audio->codecpar);
+    bsf->time_base_in = in_audio->time_base;
+    if (av_bsf_init(bsf.get()) == 0) bsf_ = std::move(bsf);
+  }
+
+  int write_packet(AVPacket* packet, const AVStream* in_audio) {
+    packet->stream_index = out_audio_->index;
+    int64_t duration = packet->duration > 0
+        ? av_rescale_q(packet->duration, in_audio->time_base, out_audio_->time_base)
+        : 0;
+    if (duration <= 0 && in_audio->codecpar->frame_size > 0 && in_audio->codecpar->sample_rate > 0) {
+      duration = av_rescale_q(
+          in_audio->codecpar->frame_size,
+          AVRational{1, in_audio->codecpar->sample_rate},
+          out_audio_->time_base);
+    }
+    if (duration <= 0) duration = 1;
+
+    packet->pts = next_audio_ts_;
+    packet->dts = next_audio_ts_;
+    packet->duration = duration;
+    const int rc = av_interleaved_write_frame(output_.get(), packet);
+    if (rc == 0) {
+      wrote_packets_ = true;
+      next_audio_ts_ += duration;
+    }
+    return rc;
+  }
+
+  std::string output_path_;
+  const RecordingMetadata& metadata_;
+  OutputPtr output_;
+  BsfPtr bsf_;
+  AVStream* out_audio_ = nullptr;
+  int64_t next_audio_ts_ = 0;
+  bool wrote_packets_ = false;
+};
+
+bool record_source(
+    const RadikoStreamPlan& stream_plan,
+    const RadikoStreamSource& source,
+    const std::string& output_path,
+    const RecordingMetadata& metadata) {
+  if (source.chunks.empty()) return log_failure("stream source is empty");
+
+  AudioRemuxer remuxer(output_path, metadata);
+  for (std::size_t chunk_index = 0; chunk_index < source.chunks.size(); ++chunk_index) {
+    const std::string chunk = " on chunk " + std::to_string(chunk_index);
+    AVDictionary* options = nullptr;
+    av_dict_set(&options, "headers", stream_plan.request_headers.c_str(), 0);
+    av_dict_set(&options, "http_seekable", "0", 0);
+    av_dict_set(&options, "seekable", "0", 0);
+    InputPtr input;
+    int rc = open_input(input, source.chunks[chunk_index].url, &options);
+    av_dict_free(&options);
+    if (rc < 0) return log_failure("avformat_open_input failed" + chunk, rc);
+
+    rc = avformat_find_stream_info(input.get(), nullptr);
+    if (rc < 0) return log_failure("avformat_find_stream_info failed" + chunk, rc);
+
+    const int audio_index = find_stream_index(input.get(), AVMEDIA_TYPE_AUDIO);
+    if (audio_index < 0) return log_failure("audio stream not found" + chunk);
+    if (!remuxer.write_chunk(input.get(), audio_index, chunk_index)) return false;
+  }
+  return remuxer.finish();
+}
+
+}  // namespace
+
+bool record_radiko(
+    const RadikoStreamPlan& stream_plan,
+    const std::string& output_path,
+    const RecordingMetadata& metadata) {
+  const std::filesystem::path parent = std::filesystem::path(output_path).parent_path();
+  if (!parent.empty()) {
+    std::error_code error;
+    std::filesystem::create_directories(parent, error);
+    if (error) {
+      std::cerr << "Error: Failed to create directory " << parent.string() << ": " << error.message() << std::endl;
+      return false;
     }
   }
 
-#ifdef USE_LIBAV
-  // Library-based remux with optional attached_pic (cover image).
-  auto do_libav = [&](const RadikoStreamSource& source) -> bool {
-    // Suppress libav info logs (e.g., segment opening spam)
-    av_log_set_level(AV_LOG_ERROR);
-    AVFormatContext* out_fmt = nullptr;  // MP4/M4A output
-    AVFormatContext* img_fmt = nullptr;  // optional image input
-    AVBSFContext* bsf = nullptr;
-    int img_stream = -1;
-    AVStream* out_a = nullptr;
-    int64_t next_audio_ts = 0;
-    bool wrote_packets = false;
+  TemporaryOutput temporary(output_path);
+  if (!temporary.valid()) {
+    std::cerr << "Error: Failed to create a temporary recording beside " << output_path << std::endl;
+    return false;
+  }
 
-    if (source.chunks.empty()) {
-      std::cerr << "libav: stream source is empty\n";
-      return false;
-    }
-
-    auto cleanup = [&]() {
-      if (!(out_fmt && (out_fmt->oformat->flags & AVFMT_NOFILE)) && out_fmt && out_fmt->pb) avio_closep(&out_fmt->pb);
-      if (bsf) av_bsf_free(&bsf);
-      if (img_fmt) avformat_close_input(&img_fmt);
-      if (out_fmt) avformat_free_context(out_fmt);
-    };
-
-    for (size_t chunk_index = 0; chunk_index < source.chunks.size(); ++chunk_index) {
-      AVFormatContext* in_fmt = nullptr;
-      AVDictionary* opts = nullptr;
-      av_dict_set(&opts, "headers", stream_plan.request_headers.c_str(), 0);
-      av_dict_set(&opts, "http_seekable", "0", 0);
-      av_dict_set(&opts, "seekable", "0", 0);
-      int rc = avformat_open_input(&in_fmt, source.chunks[chunk_index].url.c_str(), nullptr, &opts);
-      av_dict_free(&opts);
-      if (rc < 0) {
-        std::cerr << "libav: avformat_open_input failed on chunk " << chunk_index
-                  << ": " << av_error_to_string(rc) << "\n";
-        if (in_fmt) avformat_close_input(&in_fmt);
-        cleanup();
-        return false;
-      }
-
-      rc = avformat_find_stream_info(in_fmt, nullptr);
-      if (rc < 0) {
-        std::cerr << "libav: avformat_find_stream_info failed on chunk " << chunk_index
-                  << ": " << av_error_to_string(rc) << "\n";
-        avformat_close_input(&in_fmt);
-        cleanup();
-        return false;
-      }
-
-      const int audio_stream = find_audio_stream_index(in_fmt);
-      if (audio_stream < 0) {
-        std::cerr << "libav: audio stream not found on chunk " << chunk_index << "\n";
-        avformat_close_input(&in_fmt);
-        cleanup();
-        return false;
-      }
-
-      AVStream* in_a = in_fmt->streams[audio_stream];
-      if (!out_fmt) {
-        rc = avformat_alloc_output_context2(&out_fmt, nullptr, "mp4", outputPath.c_str());
-        if (rc < 0) {
-          std::cerr << "libav: avformat_alloc_output_context2 failed: " << av_error_to_string(rc) << "\n";
-          avformat_close_input(&in_fmt);
-          cleanup();
-          return false;
-        }
-
-        out_a = avformat_new_stream(out_fmt, nullptr);
-        if (!out_a) {
-          std::cerr << "libav: avformat_new_stream (audio) returned null\n";
-          avformat_close_input(&in_fmt);
-          cleanup();
-          return false;
-        }
-        rc = avcodec_parameters_copy(out_a->codecpar, in_a->codecpar);
-        if (rc < 0) {
-          std::cerr << "libav: avcodec_parameters_copy failed: " << av_error_to_string(rc) << "\n";
-          avformat_close_input(&in_fmt);
-          cleanup();
-          return false;
-        }
-        out_a->codecpar->codec_tag = 0;
-        out_a->time_base = in_a->time_base;
-
-        if (!image_url.empty()) {
-          if ((rc = avformat_open_input(&img_fmt, image_url.c_str(), nullptr, nullptr)) == 0) {
-            if (avformat_find_stream_info(img_fmt, nullptr) >= 0) {
-              for (unsigned i = 0; i < img_fmt->nb_streams; ++i) {
-                if (img_fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
-                  img_stream = static_cast<int>(i);
-                  break;
-                }
-              }
-              if (img_stream >= 0) {
-                AVStream* out_img = avformat_new_stream(out_fmt, nullptr);
-                AVStream* in_v = img_fmt->streams[img_stream];
-                if (out_img && avcodec_parameters_copy(out_img->codecpar, in_v->codecpar) >= 0) {
-                  out_img->codecpar->codec_tag = 0;
-                  out_img->disposition |= AV_DISPOSITION_ATTACHED_PIC;
-                }
-              }
-            }
-          } else {
-            std::cerr << "libav: avformat_open_input(image) failed: " << av_error_to_string(rc) << " (non-fatal)\n";
-          }
-        }
-        if (in_a->codecpar->codec_id == AV_CODEC_ID_AAC) {
-          const AVBitStreamFilter* f = av_bsf_get_by_name("aac_adtstoasc");
-          if (f && av_bsf_alloc(f, &bsf) == 0) {
-            avcodec_parameters_copy(bsf->par_in, in_a->codecpar);
-            bsf->time_base_in = in_a->time_base;
-            if (av_bsf_init(bsf) < 0) {
-              av_bsf_free(&bsf);
-              bsf = nullptr;
-            }
-          }
-        }
-
-        if (!pfm.empty()) av_dict_set(&out_fmt->metadata, "artist", pfm.c_str(), 0);
-        if (!album_title.empty()) av_dict_set(&out_fmt->metadata, "album", album_title.c_str(), 0);
-
-        if (!(out_fmt->oformat->flags & AVFMT_NOFILE)) {
-          rc = avio_open(&out_fmt->pb, outputPath.c_str(), AVIO_FLAG_WRITE);
-          if (rc < 0) {
-            std::cerr << "libav: avio_open failed for " << outputPath
-                      << ": " << av_error_to_string(rc) << "\n";
-            avformat_close_input(&in_fmt);
-            cleanup();
-            return false;
-          }
-        }
-
-        rc = avformat_write_header(out_fmt, nullptr);
-        if (rc < 0) {
-          std::cerr << "libav: avformat_write_header failed: " << av_error_to_string(rc) << "\n";
-          avformat_close_input(&in_fmt);
-          cleanup();
-          return false;
-        }
-
-        if (img_fmt && img_stream >= 0 && out_fmt->nb_streams > 1) {
-          AVPacket* ipkt = av_packet_alloc();
-          if (ipkt) {
-            while (av_read_frame(img_fmt, ipkt) >= 0) {
-              if (ipkt->stream_index == img_stream) {
-                ipkt->stream_index = 1;
-                av_interleaved_write_frame(out_fmt, ipkt);
-                av_packet_unref(ipkt);
-                break;
-              }
-              av_packet_unref(ipkt);
-            }
-            av_packet_free(&ipkt);
-          }
-        }
-      }
-
-      AVPacket* pkt = av_packet_alloc();
-      AVPacket* filt = bsf ? av_packet_alloc() : nullptr;
-      if (!pkt || (bsf && !filt)) {
-        std::cerr << "libav: packet allocation failed on chunk " << chunk_index << "\n";
-        if (filt) av_packet_free(&filt);
-        if (pkt) av_packet_free(&pkt);
-        avformat_close_input(&in_fmt);
-        cleanup();
-        return false;
-      }
-
-      auto write_packet = [&](AVPacket* packet) {
-        packet->stream_index = out_a->index;
-        int64_t duration = packet->duration > 0
-            ? av_rescale_q(packet->duration, in_a->time_base, out_a->time_base)
-            : 0;
-        if (duration <= 0 && in_a->codecpar->frame_size > 0 && in_a->codecpar->sample_rate > 0) {
-          duration = av_rescale_q(
-              in_a->codecpar->frame_size,
-              AVRational{1, in_a->codecpar->sample_rate},
-              out_a->time_base);
-        }
-        if (duration <= 0) duration = 1;
-
-        packet->pts = next_audio_ts;
-        packet->dts = next_audio_ts;
-        packet->duration = duration;
-        const int rc_write = av_interleaved_write_frame(out_fmt, packet);
-        if (rc_write == 0) {
-          wrote_packets = true;
-          next_audio_ts += duration;
-        }
-        return rc_write;
-      };
-
-      int read_rc = 0;
-      while ((read_rc = av_read_frame(in_fmt, pkt)) >= 0) {
-        if (pkt->stream_index != audio_stream) {
-          av_packet_unref(pkt);
-          continue;
-        }
-        if (bsf) {
-          if (av_bsf_send_packet(bsf, pkt) == 0) {
-            while (av_bsf_receive_packet(bsf, filt) == 0) {
-              if (write_packet(filt) < 0) {
-                std::cerr << "libav: filtered packet write failed on chunk "
-                          << chunk_index << "\n";
-                av_packet_unref(filt);
-                av_packet_unref(pkt);
-                av_packet_free(&filt);
-                av_packet_free(&pkt);
-                avformat_close_input(&in_fmt);
-                cleanup();
-                return false;
-              }
-              av_packet_unref(filt);
-            }
-          }
-          av_packet_unref(pkt);
-        } else {
-          if (write_packet(pkt) < 0) {
-            std::cerr << "libav: packet write failed on chunk " << chunk_index << "\n";
-            av_packet_unref(pkt);
-            if (filt) av_packet_free(&filt);
-            av_packet_free(&pkt);
-            avformat_close_input(&in_fmt);
-            cleanup();
-            return false;
-          }
-          av_packet_unref(pkt);
-        }
-      }
-
-      if (read_rc < 0 && read_rc != AVERROR_EOF) {
-        std::cerr << "libav: av_read_frame failed on chunk " << chunk_index
-                  << ": " << av_error_to_string(read_rc) << "\n";
-        if (filt) av_packet_free(&filt);
-        av_packet_free(&pkt);
-        avformat_close_input(&in_fmt);
-        cleanup();
-        return false;
-      }
-      if (filt) av_packet_free(&filt);
-      av_packet_free(&pkt);
-      avformat_close_input(&in_fmt);
-    }
-
-    if (!out_fmt || !wrote_packets) {
-      std::cerr << "libav: source produced no writable audio packets\n";
-      cleanup();
-      return false;
-    }
-
-    const int trailer_rc = av_write_trailer(out_fmt);
-    if (trailer_rc < 0) {
-      std::cerr << "libav: av_write_trailer failed: "
-                << av_error_to_string(trailer_rc) << "\n";
-      cleanup();
-      return false;
-    }
-    cleanup();
-    return true;
-  };
+  // Suppress libav info logs (e.g., segment opening spam)
+  av_log_set_level(AV_LOG_ERROR);
   for (std::size_t source_index = 0; source_index < stream_plan.sources.size(); ++source_index) {
     const auto& source = stream_plan.sources[source_index];
     std::cerr << "libav: trying source " << source_index
               << " with " << source.chunks.size() << " chunks\n";
-    if (do_libav(source)) return true;
+    if (record_source(stream_plan, source, temporary.path(), metadata)) {
+      return temporary.commit(output_path);
+    }
     std::cerr << "libav: source " << source_index << " failed\n";
   }
-#endif
-  std::cerr << "Recording failed: libav remux path only (CLI disabled)\n";
+  std::cerr << "Recording failed: no stream source could be recorded.\n";
   return false;
 }
 

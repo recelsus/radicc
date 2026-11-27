@@ -18,11 +18,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(radicc_utils
-  src/app/common.cpp
-  src/core/radiko_http.cpp
   src/utils/base64.cpp
   src/utils/date.cpp
   src/utils/environment.cpp
+  src/utils/text.cpp
 )
 target_include_directories(radicc_utils PUBLIC
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
@@ -35,9 +34,9 @@ add_library(radicc_radiko
   src/app/record_resolver.cpp
   src/core/program_config.cpp
   src/core/radiko_auth.cpp
+  src/core/radiko_http.cpp
   src/core/radiko_stream.cpp
   src/core/url_parser.cpp
-  src/core/radiko_programs_date.cpp
   src/core/radiko_programs.cpp
   src/core/radiko_programs_xml.cpp
 )
@@ -113,116 +112,110 @@ if(PROJECT_IS_TOP_LEVEL AND RADICC_BUILD_CLI)
   install(FILES LICENSE README.md README-ja.md THIRD_PARTY_NOTICES.md
     DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/radicc)
 endif()
-option(RADICC_USE_LIBAV "Use FFmpeg libav* libraries (default ON)" ON)
 
-if (RADICC_USE_LIBAV)
-  add_library(radicc_ffmpeg INTERFACE)
+# FFmpeg (libavformat, libavcodec, libavutil) is a required dependency.
+add_library(radicc_ffmpeg INTERFACE)
 
-  function(radicc_append_existing_dirs out_var)
-    set(_existing_dirs "")
-    foreach(_dir IN LISTS ARGN)
-      if (EXISTS "${_dir}")
-        list(APPEND _existing_dirs "${_dir}")
-      endif()
-    endforeach()
-    set(${out_var} "${_existing_dirs}" PARENT_SCOPE)
-  endfunction()
-
-  set(_radicc_ffmpeg_found OFF)
-  set(_radicc_pkgconfig_hint OFF)
-
-  find_package(PkgConfig QUIET)
-  if (PkgConfig_FOUND)
-    pkg_check_modules(AVFORMAT QUIET libavformat)
-    pkg_check_modules(AVCODEC QUIET libavcodec)
-    pkg_check_modules(AVUTIL QUIET libavutil)
-
-    radicc_append_existing_dirs(
-      _radicc_ffmpeg_include_dirs
-      ${AVFORMAT_INCLUDE_DIRS}
-      ${AVCODEC_INCLUDE_DIRS}
-      ${AVUTIL_INCLUDE_DIRS}
-    )
-
-    if (AVFORMAT_FOUND AND AVCODEC_FOUND AND AVUTIL_FOUND)
-      if (_radicc_ffmpeg_include_dirs)
-        target_include_directories(radicc_ffmpeg INTERFACE ${_radicc_ffmpeg_include_dirs})
-        target_link_directories(radicc_ffmpeg INTERFACE
-          ${AVFORMAT_LIBRARY_DIRS}
-          ${AVCODEC_LIBRARY_DIRS}
-          ${AVUTIL_LIBRARY_DIRS}
-        )
-        target_link_libraries(radicc_ffmpeg INTERFACE
-          ${AVFORMAT_LINK_LIBRARIES}
-          ${AVCODEC_LINK_LIBRARIES}
-          ${AVUTIL_LINK_LIBRARIES}
-        )
-        set(_radicc_ffmpeg_found ON)
-      else()
-        set(_radicc_pkgconfig_hint ON)
-      endif()
+function(radicc_append_existing_dirs out_var)
+  set(_existing_dirs "")
+  foreach(_dir IN LISTS ARGN)
+    if (EXISTS "${_dir}")
+      list(APPEND _existing_dirs "${_dir}")
     endif()
-  endif()
+  endforeach()
+  set(${out_var} "${_existing_dirs}" PARENT_SCOPE)
+endfunction()
 
-  if (NOT _radicc_ffmpeg_found)
-    if (APPLE)
-      set(_radicc_ffmpeg_roots /opt/homebrew /usr/local /usr)
-    else()
-      set(_radicc_ffmpeg_roots /usr /usr/local)
-    endif()
+set(_radicc_ffmpeg_found OFF)
+set(_radicc_pkgconfig_hint OFF)
 
-    find_path(RADICC_FFMPEG_INCLUDE_DIR
-      NAMES libavformat/avformat.h
-      HINTS ${_radicc_ffmpeg_roots}
-      PATH_SUFFIXES include
-    )
-    find_library(RADICC_AVFORMAT_LIBRARY
-      NAMES avformat
-      HINTS ${_radicc_ffmpeg_roots}
-      PATH_SUFFIXES lib
-    )
-    find_library(RADICC_AVCODEC_LIBRARY
-      NAMES avcodec
-      HINTS ${_radicc_ffmpeg_roots}
-      PATH_SUFFIXES lib
-    )
-    find_library(RADICC_AVUTIL_LIBRARY
-      NAMES avutil
-      HINTS ${_radicc_ffmpeg_roots}
-      PATH_SUFFIXES lib
-    )
+find_package(PkgConfig QUIET)
+if (PkgConfig_FOUND)
+  pkg_check_modules(AVFORMAT QUIET libavformat)
+  pkg_check_modules(AVCODEC QUIET libavcodec)
+  pkg_check_modules(AVUTIL QUIET libavutil)
 
-    if (RADICC_FFMPEG_INCLUDE_DIR AND RADICC_AVFORMAT_LIBRARY AND RADICC_AVCODEC_LIBRARY AND RADICC_AVUTIL_LIBRARY)
-      target_include_directories(radicc_ffmpeg INTERFACE ${RADICC_FFMPEG_INCLUDE_DIR})
+  radicc_append_existing_dirs(
+    _radicc_ffmpeg_include_dirs
+    ${AVFORMAT_INCLUDE_DIRS}
+    ${AVCODEC_INCLUDE_DIRS}
+    ${AVUTIL_INCLUDE_DIRS}
+  )
+
+  if (AVFORMAT_FOUND AND AVCODEC_FOUND AND AVUTIL_FOUND)
+    if (_radicc_ffmpeg_include_dirs)
+      target_include_directories(radicc_ffmpeg INTERFACE ${_radicc_ffmpeg_include_dirs})
+      target_link_directories(radicc_ffmpeg INTERFACE
+        ${AVFORMAT_LIBRARY_DIRS}
+        ${AVCODEC_LIBRARY_DIRS}
+        ${AVUTIL_LIBRARY_DIRS}
+      )
       target_link_libraries(radicc_ffmpeg INTERFACE
-        ${RADICC_AVFORMAT_LIBRARY}
-        ${RADICC_AVCODEC_LIBRARY}
-        ${RADICC_AVUTIL_LIBRARY}
+        ${AVFORMAT_LINK_LIBRARIES}
+        ${AVCODEC_LINK_LIBRARIES}
+        ${AVUTIL_LINK_LIBRARIES}
       )
       set(_radicc_ffmpeg_found ON)
+    else()
+      set(_radicc_pkgconfig_hint ON)
     endif()
   endif()
+endif()
 
-  if (NOT _radicc_ffmpeg_found)
-    if (APPLE AND _radicc_pkgconfig_hint)
-      message(FATAL_ERROR
-        "FFmpeg headers/libs were reported by pkg-config, but the include paths do not exist. "
-        "This usually means Homebrew upgraded or removed an old ffmpeg keg. "
-        "Try reinstalling ffmpeg/pkg-config or fixing PKG_CONFIG_PATH, then re-run CMake."
-      )
-    endif()
+if (NOT _radicc_ffmpeg_found)
+  if (APPLE)
+    set(_radicc_ffmpeg_roots /opt/homebrew /usr/local /usr)
+  else()
+    set(_radicc_ffmpeg_roots /usr /usr/local)
+  endif()
+
+  find_path(RADICC_FFMPEG_INCLUDE_DIR
+    NAMES libavformat/avformat.h
+    HINTS ${_radicc_ffmpeg_roots}
+    PATH_SUFFIXES include
+  )
+  find_library(RADICC_AVFORMAT_LIBRARY
+    NAMES avformat
+    HINTS ${_radicc_ffmpeg_roots}
+    PATH_SUFFIXES lib
+  )
+  find_library(RADICC_AVCODEC_LIBRARY
+    NAMES avcodec
+    HINTS ${_radicc_ffmpeg_roots}
+    PATH_SUFFIXES lib
+  )
+  find_library(RADICC_AVUTIL_LIBRARY
+    NAMES avutil
+    HINTS ${_radicc_ffmpeg_roots}
+    PATH_SUFFIXES lib
+  )
+
+  if (RADICC_FFMPEG_INCLUDE_DIR AND RADICC_AVFORMAT_LIBRARY AND RADICC_AVCODEC_LIBRARY AND RADICC_AVUTIL_LIBRARY)
+    target_include_directories(radicc_ffmpeg INTERFACE ${RADICC_FFMPEG_INCLUDE_DIR})
+    target_link_libraries(radicc_ffmpeg INTERFACE
+      ${RADICC_AVFORMAT_LIBRARY}
+      ${RADICC_AVCODEC_LIBRARY}
+      ${RADICC_AVUTIL_LIBRARY}
+    )
+    set(_radicc_ffmpeg_found ON)
+  endif()
+endif()
+
+if (NOT _radicc_ffmpeg_found)
+  if (APPLE AND _radicc_pkgconfig_hint)
     message(FATAL_ERROR
-      "libavformat/libavcodec/libavutil not found. Install FFmpeg dev packages or set "
-      "-DRADICC_USE_LIBAV=OFF explicitly (not recommended)."
+      "FFmpeg headers/libs were reported by pkg-config, but the include paths do not exist. "
+      "This usually means Homebrew upgraded or removed an old ffmpeg keg. "
+      "Try reinstalling ffmpeg/pkg-config or fixing PKG_CONFIG_PATH, then re-run CMake."
     )
   endif()
-
-  message(STATUS "libav* found; enabling library-based recorder (default)")
-  target_compile_definitions(radicc_recording PRIVATE USE_LIBAV)
-  target_link_libraries(radicc_recording PUBLIC radicc_ffmpeg)
-else()
-  message(FATAL_ERROR "CLI recorder has been deprecated. Build with RADICC_USE_LIBAV=ON (default).")
+  message(FATAL_ERROR
+    "libavformat/libavcodec/libavutil not found. Install the FFmpeg development packages."
+  )
 endif()
+
+message(STATUS "libav* found")
+target_link_libraries(radicc_recording PUBLIC radicc_ffmpeg)
 
 if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
   add_executable(radicc_tests
@@ -232,6 +225,11 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     ${PROJECT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/src
   )
-  target_link_libraries(radicc_tests PRIVATE radicc_radiko)
+  if(RADICC_BUILD_CLI)
+    target_link_libraries(radicc_tests PRIVATE radicc_cli)
+    target_compile_definitions(radicc_tests PRIVATE RADICC_TEST_CLI)
+  else()
+    target_link_libraries(radicc_tests PRIVATE radicc::core)
+  endif()
   add_test(NAME radicc_tests COMMAND radicc_tests)
 endif()

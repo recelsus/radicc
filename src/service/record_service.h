@@ -9,13 +9,15 @@
 namespace radicc {
 
 struct RecordExecutionResult {
-  ResolvedRecord resolved;
+  ResolvedRecord resolved;  // resolved.ft / resolved.to are the start and end times
   OutputPaths paths;
-  std::string start_time;
-  std::string end_time;
 };
 
+// Resolves the broadcast and, unless options.fetch_only is set, records it.
+// Throws RadiccError on failure. Progress is logged to stderr only.
 RecordExecutionResult execute_record_request(const CommandOptions& options);
 std::string build_record_result_json(const CommandOptions& options, const RecordExecutionResult& result);
+// The -i or -t value used to select the programme (empty in URL mode).
+std::string programme_selector(const CommandOptions& options);
 
 }  // namespace radicc

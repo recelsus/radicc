@@ -1,117 +1,129 @@
 #include "service/record_service.h"
 
-#include "app/common.h"
 #include "core/radiko_auth.h"
 #include "core/radiko_recorder.h"
 #include "core/radiko_stream.h"
-#include "utils/date.h"
 #include "utils/environment.h"
+#include "utils/error.h"
+#include "utils/text.h"
 
 #include <iostream>
 #include <optional>
 #include <sstream>
 
 namespace radicc {
+namespace {
+
+// Holds an optional Radiko login and logs out when it goes out of scope,
+// including when resolution or recording throws.
+class RadikoSession {
+ public:
+  explicit RadikoSession(std::optional<RadikoLoginSession> login) : login_(std::move(login)) {}
+  ~RadikoSession() {
+    if (login_) logout_from_radiko(login_->session_id);
+  }
+  RadikoSession(const RadikoSession&) = delete;
+  RadikoSession& operator=(const RadikoSession&) = delete;
+
+  std::string session_id() const { return login_ ? login_->session_id : std::string(); }
+  bool is_areafree() const { return login_ && login_->is_areafree; }
+  bool has_account_range() const { return login_ && login_->has_timefree30.has_value(); }
+  int max_timefree_days() const { return login_ && login_->has_timefree30.value_or(false) ? 30 : 7; }
+
+ private:
+  std::optional<RadikoLoginSession> login_;
+};
+
+std::optional<RadikoLoginSession> login_if_configured(bool quiet) {
+  const auto credentials = read_radiko_credentials();
+  if (!credentials) {
+    if (!quiet) std::cerr << "No Radiko credentials found; proceeding without login." << std::endl;
+    return std::nullopt;
+  }
+  std::cerr << "Radiko credentials found; attempting login." << std::endl;
+  auto login = login_to_radiko(credentials->user, credentials->pass);
+  if (login) {
+    std::cerr << "Radiko login succeeded; areafree: "
+              << (login->is_areafree ? "enabled" : "disabled") << std::endl;
+  } else if (!quiet) {
+    std::cerr << "Warning: Login failed, proceeding without Radiko Premium access." << std::endl;
+  }
+  return login;
+}
+
+void record_resolved_programme(const RecordExecutionResult& result, const RadikoSession& session) {
+  const auto& resolved = result.resolved;
+  std::cerr << "Starting Radiko authorization." << std::endl;
+  const auto auth_state = authorize_radiko(session.session_id());
+  if (!auth_state) fail("Authorization failed.");
+  std::cerr << "Radiko authorization succeeded: area=" << auth_state->area_id << std::endl;
+
+  const auto station_available = is_station_available_in_area(resolved.station_id, auth_state->area_id);
+  if (!session.is_areafree() && station_available.has_value() && !*station_available) {
+    fail("Station " + resolved.station_id + " is outside authorized area "
+        + auth_state->area_id + ". Radiko Premium login is required.");
+  }
+  const bool use_areafree_stream = session.is_areafree() && !station_available.value_or(false);
+  std::cerr << "Station availability: "
+            << (station_available.has_value() ? (*station_available ? "local" : "outside area") : "unknown")
+            << ", stream mode: " << (use_areafree_stream ? "areafree" : "local") << std::endl;
+
+  const auto stream_plan = build_timefree_stream_plan(
+      resolved.station_id, resolved.ft, resolved.to, use_areafree_stream, *auth_state);
+  if (!stream_plan) fail("Failed to resolve timefree stream request.");
+  std::size_t chunk_count = 0;
+  for (const auto& source : stream_plan->sources) chunk_count += source.chunks.size();
+  std::cerr << "Timefree stream plan resolved: sources=" << stream_plan->sources.size()
+            << ", chunks=" << chunk_count << std::endl;
+
+  const RecordingMetadata metadata{resolved.pfm, resolved.title, resolved.image_url};
+  if (!record_radiko(*stream_plan, result.paths.output_path, metadata)) {
+    fail("Failed to record the broadcast.");
+  }
+}
+
+}  // namespace
+
+std::string programme_selector(const CommandOptions& options) {
+  return options.id.empty() ? options.target : options.id;
+}
 
 RecordExecutionResult execute_record_request(const CommandOptions& options) {
-  std::string radiko_user, radiko_pass, output_dir;
-  if (!check_radiko_credentials(radiko_user, radiko_pass, output_dir) && !options.json_output) {
-    std::cerr << "No Radiko credentials found. Proceeding without login." << std::endl;
-  }
-
-  std::string session_id;
-  bool is_areafree = false;
-  std::optional<bool> has_timefree30;
-  if (!radiko_user.empty() && !radiko_pass.empty()) {
-    std::cerr << "Radiko credentials found; attempting login." << std::endl;
-    auto login = login_to_radiko(radiko_user, radiko_pass);
-    if (login) {
-      session_id = login->session_id;
-      is_areafree = login->is_areafree;
-      has_timefree30 = login->has_timefree30;
-      std::cerr << "Radiko login succeeded; areafree: "
-                << (is_areafree ? "enabled" : "disabled") << std::endl;
-    } else if (!options.json_output) {
-      std::cerr << "Warning: Login failed, proceeding without Radiko Premium access." << std::endl;
-    }
-  } else if (!options.json_output) {
-    std::cerr << "No Radiko credentials provied, proceeding without Radiko Premium access." << std::endl;
-  }
+  const RadikoSession session(login_if_configured(options.json_output));
+  const int max_timefree_days = session.max_timefree_days();
+  std::cerr << "Radiko timefree range: " << max_timefree_days << " days ("
+            << (session.has_account_range() ? "account" : "default") << ")" << std::endl;
 
   RecordExecutionResult result;
-  const int max_timefree_days = has_timefree30.value_or(false) ? 30 : 7;
-  std::cerr << "Radiko timefree range: " << max_timefree_days << " days ("
-            << (has_timefree30.has_value() ? "account" : "default")
-            << ")" << std::endl;
   result.resolved = resolve_record_command(options, max_timefree_days);
   std::cerr << "Resolved recording: station=" << result.resolved.station_id
             << ", duration_minutes=" << result.resolved.duration << std::endl;
   result.paths = resolve_output_paths(
-      output_dir, options.output, options.filename, result.resolved.title, result.resolved.dir_name,
-      result.resolved.datetime, result.resolved.date_offset);
-  result.start_time = generate_14digit_datetime(result.resolved.datetime, 0);
-  result.end_time = generate_14digit_datetime(result.resolved.datetime, result.resolved.duration);
+      default_output_directory(), options.output, options.filename, result.resolved.title,
+      result.resolved.dir_name, result.resolved.ft, result.resolved.date_offset);
 
-  if (!result.resolved.fetch_only) {
-    std::cerr << "Starting Radiko authorization." << std::endl;
-    auto auth_state = authorize_radiko(session_id);
-    if (!auth_state) print_error_and_exit("Authorization failed.");
-    std::cerr << "Radiko authorization succeeded: area=" << auth_state->area_id << std::endl;
-    const auto station_available =
-        is_station_available_in_area(result.resolved.station_id, auth_state->area_id);
-    if (!is_areafree && station_available.has_value() && !*station_available) {
-        print_error_and_exit(
-            "Station " + result.resolved.station_id + " is outside authorized area "
-            + auth_state->area_id + ". Radiko Premium login is required.");
-    }
-    const bool use_areafree_stream =
-        is_areafree && (!station_available.has_value() || !*station_available);
-    std::cerr << "Station availability: "
-              << (station_available.has_value() ? (*station_available ? "local" : "outside area") : "unknown")
-              << ", stream mode: " << (use_areafree_stream ? "areafree" : "local") << std::endl;
-    auto stream_plan = build_timefree_stream_plan(
-        result.resolved.station_id, result.start_time, result.end_time, use_areafree_stream, *auth_state);
-    if (!stream_plan) print_error_and_exit("Failed to resolve timefree stream request.");
-    std::size_t chunk_count = 0;
-    for (const auto& source : stream_plan->sources) {
-      chunk_count += source.chunks.size();
-    }
-    std::cerr << "Timefree stream plan resolved: sources=" << stream_plan->sources.size()
-              << ", chunks=" << chunk_count << std::endl;
-    if (!options.json_output) {
-      std::cerr << "Radiko authorization area: " << stream_plan->area_id
-                << ", areafree stream: " << (use_areafree_stream ? "enabled" : "disabled") << std::endl;
-    }
-    if (!record_radiko(
-            *stream_plan, result.paths.filename, result.resolved.pfm, result.resolved.title,
-            result.paths.dir_name, result.paths.output_dir, result.resolved.image_url)) {
-      print_error_and_exit("Failed to record the broadcast.");
-    }
-    logout_from_radiko(session_id);
-  } else if (!options.json_output) {
-    std::cout << "--fetch was specified, recording was skipped." << std::endl;
-  }
-
+  if (!options.fetch_only) record_resolved_programme(result, session);
   return result;
 }
 
 std::string build_record_result_json(const CommandOptions& options, const RecordExecutionResult& result) {
+  const auto& resolved = result.resolved;
   std::ostringstream json;
   json << '{'
-       << "\"id\":\"" << json_escape(options.id.empty() ? options.target : options.id) << "\","
-       << "\"station_id\":\"" << json_escape(result.resolved.station_id) << "\","
-       << "\"start_time\":\"" << json_escape(result.start_time) << "\","
-       << "\"end_time\":\"" << json_escape(result.end_time) << "\","
-       << "\"duration_minutes\":" << result.resolved.duration << ','
+       << "\"id\":\"" << json_escape(programme_selector(options)) << "\","
+       << "\"station_id\":\"" << json_escape(resolved.station_id) << "\","
+       << "\"start_time\":\"" << json_escape(resolved.ft) << "\","
+       << "\"end_time\":\"" << json_escape(resolved.to) << "\","
+       << "\"duration_minutes\":" << resolved.duration << ','
        << "\"output_file\":\"" << json_escape(result.paths.filename) << "\","
        << "\"filepath\":\"" << json_escape(result.paths.absolute_path) << "\","
-       << "\"title\":\"" << json_escape(result.resolved.title) << "\","
+       << "\"title\":\"" << json_escape(resolved.title) << "\","
        << "\"dir\":\"" << json_escape(result.paths.dir_name) << "\","
        << "\"directory\":\"" << json_escape(result.paths.directory_path) << "\","
-       << "\"pfm\":\"" << json_escape(result.resolved.pfm) << "\","
-       << "\"image_url\":\"" << json_escape(result.resolved.image_url) << "\","
-       << "\"date\":\"" << json_escape(result.start_time.substr(0, 8)) << "\","
-       << "\"fetch_only\":" << (result.resolved.fetch_only ? "true" : "false")
+       << "\"pfm\":\"" << json_escape(resolved.pfm) << "\","
+       << "\"image_url\":\"" << json_escape(resolved.image_url) << "\","
+       << "\"date\":\"" << json_escape(resolved.ft.substr(0, 8)) << "\","
+       << "\"fetch_only\":" << (options.fetch_only ? "true" : "false")
        << '}';
   return json.str();
 }

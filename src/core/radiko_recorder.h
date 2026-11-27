@@ -5,9 +5,17 @@
 
 namespace radicc {
 
-bool record_radiko(const RadikoStreamPlan& stream_plan, const std::string& filename,
-                   const std::string& pfm, const std::string& album_title,
-                   const std::string& dir_name, const std::string& outputDir,
-                   const std::string& image_url = std::string());
+struct RecordingMetadata {
+  std::string artist;  // pfm
+  std::string album;   // programme title
+  std::string image_url;
+};
+
+// Remuxes the stream plan into an m4a beside `output_path`, then moves it into place.
+// Failed attempts leave the destination untouched. Sources are tried in order.
+bool record_radiko(
+    const RadikoStreamPlan& stream_plan,
+    const std::string& output_path,
+    const RecordingMetadata& metadata);
 
 } // namespace radicc

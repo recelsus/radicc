@@ -14,17 +14,20 @@ int run_record_command(const CommandOptions& options) {
     return 0;
   }
 
+  const auto& resolved = result.resolved;
+  const std::string selector = programme_selector(options);
   std::cout << "\n";
-  std::cout << "ID: " << (options.id.empty() ? options.target : options.id) << "\n";
-  std::cout << "Station: " << result.resolved.station_id << "\n";
-  std::cout << "Time: " << result.start_time << " - " << result.end_time << "\n";
-  std::cout << "Duration: " << result.resolved.duration << " minutes\n";
+  if (!selector.empty()) std::cout << "ID: " << selector << "\n";
+  std::cout << "Station: " << resolved.station_id << "\n";
+  std::cout << "Time: " << resolved.ft << " - " << resolved.to << "\n";
+  std::cout << "Duration: " << resolved.duration << " minutes\n";
   std::cout << "Output File: " << result.paths.filename << "\n";
-  std::cout << "pfm: " << result.resolved.pfm << "\n";
+  std::cout << "pfm: " << resolved.pfm << "\n";
   if (!result.paths.dir_name.empty()) std::cout << "dir: " << result.paths.dir_name << "\n";
   std::cout << "Directory: " << result.paths.directory_path << "\n\n";
-  if (!result.resolved.image_url.empty()) std::cout << "(image url)   " << result.resolved.image_url << "\n";
-  std::cout << (result.resolved.fetch_only ? "Fetch completed successfully.\n" : "Recording completed successfully.\n");
+  if (!resolved.image_url.empty()) std::cout << "(image url)   " << resolved.image_url << "\n";
+  std::cout << (options.fetch_only ? "Fetch completed; recording was skipped.\n"
+                                   : "Recording completed successfully.\n");
   return 0;
 }
 

@@ -1,6 +1,6 @@
 #include "core/program_config.h"
 
-#include "app/common.h"
+#include "utils/error.h"
 #include "utils/environment.h"
 
 #include <algorithm>

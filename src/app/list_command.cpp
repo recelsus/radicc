@@ -1,8 +1,10 @@
 #include "app/list_command.h"
 
-#include "app/common.h"
 #include "core/radiko_programs.h"
+#include "core/url_parser.h"
 #include "utils/date.h"
+#include "utils/error.h"
+#include "utils/text.h"
 
 #include <iostream>
 #include <sstream>
@@ -15,7 +17,7 @@ namespace {
 std::pair<std::string, std::vector<ProgramEventInfo>> resolve_programs_for_list(
     const CommandOptions& options) {
   if (!options.date.empty()) {
-    if (!is_valid_date8(options.date)) print_error_and_exit("Date must be in YYYYMMDD format.");
+    if (!is_valid_date8(options.date)) fail("Date must be in YYYYMMDD format.");
     return {options.date, list_programs_by_station_date(options.station_id, options.date)};
   }
 
@@ -38,10 +40,10 @@ std::pair<std::string, std::vector<ProgramEventInfo>> resolve_programs_for_list(
 }  // namespace
 
 int run_list_command(const CommandOptions& options) {
-  if (options.station_id.empty()) print_error_and_exit("--station-id is required for list.");
+  if (options.station_id.empty()) fail("--station-id is required for list.");
 
   auto [schedule_date, programs] = resolve_programs_for_list(options);
-  if (programs.empty()) print_error_and_exit("No programs found for station/date.");
+  if (programs.empty()) fail("No programs found for station/date.");
 
   if (options.json_output) {
     std::ostringstream json;
@@ -59,7 +61,7 @@ int run_list_command(const CommandOptions& options) {
            << "\"event_url\":\"" << json_escape(p.event_url) << "\","
            << "\"url\":\"" << json_escape(build_timefree_url(options.station_id, p.ft)) << "\","
            << "\"image_url\":\"" << json_escape(p.image_url) << "\","
-           << "\"img\":\"" << json_escape(p.img) << "\""
+           << "\"img\":\"" << json_escape(p.image_url) << "\""
            << '}';
     }
     json << ']';

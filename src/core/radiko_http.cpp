@@ -4,17 +4,34 @@
 #include <unistd.h>
 
 namespace radicc {
+namespace {
 
-int run_command_capture(const std::vector<std::string>& args, std::string& output) {
-  int pipefd[2];
-  if (pipe(pipefd) != 0) return -1;
+void close_pipe(int fds[2]) {
+  close(fds[0]);
+  close(fds[1]);
+}
+
+}  // namespace
+
+int run_command_capture(
+    const std::vector<std::string>& args,
+    std::string& output,
+    const std::string& input) {
+  int out_pipe[2];
+  int in_pipe[2];
+  if (pipe(out_pipe) != 0) return -1;
+  if (pipe(in_pipe) != 0) {
+    close_pipe(out_pipe);
+    return -1;
+  }
 
   pid_t pid = fork();
   if (pid == 0) {
-    dup2(pipefd[1], STDOUT_FILENO);
-    dup2(pipefd[1], STDERR_FILENO);
-    close(pipefd[0]);
-    close(pipefd[1]);
+    dup2(in_pipe[0], STDIN_FILENO);
+    dup2(out_pipe[1], STDOUT_FILENO);
+    dup2(out_pipe[1], STDERR_FILENO);
+    close_pipe(in_pipe);
+    close_pipe(out_pipe);
 
     std::vector<char*> argv;
     argv.reserve(args.size() + 1);
@@ -25,18 +42,27 @@ int run_command_capture(const std::vector<std::string>& args, std::string& outpu
   }
 
   if (pid < 0) {
-    close(pipefd[0]);
-    close(pipefd[1]);
+    close_pipe(in_pipe);
+    close_pipe(out_pipe);
     return -1;
   }
 
-  close(pipefd[1]);
+  // Keep our copy of the read end open while writing so that a child which
+  // exits early cannot raise SIGPIPE here; the small input fits in the buffer.
+  for (std::size_t written = 0; written < input.size();) {
+    const ssize_t n = write(in_pipe[1], input.data() + written, input.size() - written);
+    if (n <= 0) break;
+    written += static_cast<std::size_t>(n);
+  }
+  close_pipe(in_pipe);
+  close(out_pipe[1]);
+
   char buf[4096];
   ssize_t n = 0;
-  while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
+  while ((n = read(out_pipe[0], buf, sizeof(buf))) > 0) {
     output.append(buf, static_cast<size_t>(n));
   }
-  close(pipefd[0]);
+  close(out_pipe[0]);
 
   int status = 0;
   if (waitpid(pid, &status, 0) < 0) return -1;
@@ -44,9 +70,9 @@ int run_command_capture(const std::vector<std::string>& args, std::string& outpu
   return -1;
 }
 
-std::optional<std::string> curl_text(const std::vector<std::string>& args) {
+std::optional<std::string> curl_text(const std::vector<std::string>& args, const std::string& input) {
   std::string result;
-  if (run_command_capture(args, result) != 0) return std::nullopt;
+  if (run_command_capture(args, result, input) != 0) return std::nullopt;
   return result;
 }
 
