@@ -2,15 +2,19 @@
 #include "app/output_path.h"
 
 #include <array>
-#include <cassert>
+#include <stdexcept>
 #include <string>
 
 namespace {
 
+void require(bool condition) {
+  if (!condition) throw std::runtime_error("test assertion failed");
+}
+
 void test_decode_xml_entities() {
-  assert(radicc::decode_xml_entities("モーニング娘。&apos;26") == "モーニング娘。'26");
-  assert(radicc::decode_xml_entities("&quot;A&amp;B&quot;") == "\"A&B\"");
-  assert(radicc::decode_xml_entities("&#39;&#x27;") == "''");
+  require(radicc::decode_xml_entities("モーニング娘。&apos;26") == "モーニング娘。'26");
+  require(radicc::decode_xml_entities("&quot;A&amp;B&quot;") == "\"A&B\"");
+  require(radicc::decode_xml_entities("&#39;&#x27;") == "''");
 }
 
 void test_output_path_sanitizes_generated_names() {
@@ -24,9 +28,9 @@ void test_output_path_sanitizes_generated_names() {
       datetime,
       0);
 
-  assert(paths.filename == "ABC-20260710.m4a");
-  assert(paths.dir_name == "DirName");
-  assert(paths.output_path == "/recordings/DirName/ABC-20260710.m4a");
+  require(paths.filename == "ABC-20260710.m4a");
+  require(paths.dir_name == "DirName");
+  require(paths.output_path == "/recordings/DirName/ABC-20260710.m4a");
 }
 
 void test_output_path_keeps_apostrophe() {
@@ -40,7 +44,7 @@ void test_output_path_keeps_apostrophe() {
       datetime,
       0);
 
-  assert(paths.filename == "モーニング娘。'26井上春華のはるさんち-20260710.m4a");
+  require(paths.filename == "モーニング娘。'26井上春華のはるさんち-20260710.m4a");
 }
 
 void test_output_path_date_offset() {
@@ -54,7 +58,7 @@ void test_output_path_date_offset() {
       datetime,
       1);
 
-  assert(paths.filename == "宮本佳林の雑談ラジオ-20260710.m4a");
+  require(paths.filename == "宮本佳林の雑談ラジオ-20260710.m4a");
 }
 
 }  // namespace

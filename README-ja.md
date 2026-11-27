@@ -30,6 +30,19 @@ cmake .. -DCMAKE_BUILD_TYPE=Release
 make -j
 ```
 
+ルートの `compile_commands.json` は、トップレベルの CMake ビルドディレクトリを参照します。
+
+## Library Integration
+
+別の CMake プロジェクトでは、`add_subdirectory` または `FetchContent` でこのリポジトリを取り込み、`radicc::core` にリンクできます。
+
+```cmake
+add_subdirectory(path/to/radicc)
+target_link_libraries(your_server PRIVATE radicc::core)
+```
+
+`service/record_service.h` の `radicc::execute_record_request(options)` が録音・情報解決の入口です。`radicc::CommandOptions` の `url` で単発録音を指定し、`fetch_only = true` で録音せず解決します。結果には保存先と番組情報が含まれます。アプリケーションエラーは `radicc::RadiccError` として通知されます。ライブラリには FFmpeg と実行時の `curl` が必要です。HTTP 処理とサーバーの配備は利用側のプロジェクトで行います。
+
 ## Config（.env）
 
 Radikoログイン情報など(任意)を `.env` または `env` に記述します。探索場所:
@@ -81,7 +94,7 @@ filename = ""        # 省略時は <title>-YYYYMMDD.m4a（必ず -YYYYMMDD.m4a 
 
 ## Docker CLI
 
-ホストに FFmpeg ライブラリを入れられない環境では、CLI 用イメージを使えます。既存の `docker/Dockerfile` は `radicc-server` 用のまま維持し、CLI は `docker/Dockerfile.cli` を使います。
+ホストに FFmpeg ライブラリを入れられない環境では、`docker/Dockerfile.cli` の CLI 用イメージを使えます。
 
 GHCR のイメージを使う場合:
 
@@ -176,43 +189,4 @@ docker run --rm \
 - `--date <YYYYMMDD>`: 対象日付
 - `--json`: JSON 配列で出力
 
-## Server
-
-`radicc-server` は個人利用向けの簡易 HTTP サーバーです。
-
-起動例:
-```bash
-./radicc-server --port 8080
-```
-
-health check:
-```bash
-curl http://127.0.0.1:8080/health
-```
-
-録音リクエスト:
-```bash
-curl -X POST \
-  -H 'Content-Type: application/json' \
-  -d '{"url":"https://radiko.jp/#!/ts/STATION/YYYYMMDDHHMMSS","date_offset":1}' \
-  http://127.0.0.1:8080/record
-```
-
-レスポンス例:
-```json
-{
-  "status": "done",
-  "job_id": "d18b6740d8fb41d2",
-  "download_url": "/download/d18b6740d8fb41d2",
-  "filepath": "/path/to/file.m4a",
-  "output_file": "file.m4a",
-  "title": "Program Title",
-  "start_time": "20260329000000",
-  "end_time": "20260329003000"
-}
-```
-
-ダウンロード例:
-```bash
-curl -OJ http://127.0.0.1:8080/download/d18b6740d8fb41d2
-```
+共通オプション: `-h, --help` と `-v, --version`。

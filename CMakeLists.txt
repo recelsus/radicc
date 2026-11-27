@@ -1,9 +1,17 @@
 cmake_minimum_required(VERSION 3.22)
 project(radicc VERSION 0.1.0 LANGUAGES CXX)
-include(CTest)
+if(PROJECT_IS_TOP_LEVEL)
+  include(CTest)
+endif()
+include(GNUInstallDirs)
+option(RADICC_BUILD_CLI "Build the radicc command-line tool" ${PROJECT_IS_TOP_LEVEL})
 
 # Export compile_commands.json for LSP/clangd
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+if(PROJECT_IS_TOP_LEVEL)
+  file(CREATE_LINK "${CMAKE_BINARY_DIR}/compile_commands.json"
+    "${PROJECT_SOURCE_DIR}/compile_commands.json" SYMBOLIC COPY_ON_ERROR)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,19 +19,18 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(radicc_utils
   src/app/common.cpp
-  src/cli/arguments.cpp
   src/core/radiko_http.cpp
   src/utils/base64.cpp
   src/utils/date.cpp
   src/utils/env_loader.cpp
 )
 target_include_directories(radicc_utils PUBLIC
-  ${CMAKE_SOURCE_DIR}
-  ${CMAKE_SOURCE_DIR}/src
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
 add_library(radicc_radiko
-  src/app/list_command.cpp
   src/app/output_path.cpp
   src/app/record_resolver.cpp
   src/core/radiko_auth.cpp
@@ -35,8 +42,9 @@ add_library(radicc_radiko
   src/core/toml_parser.cpp
 )
 target_include_directories(radicc_radiko PUBLIC
-  ${CMAKE_SOURCE_DIR}
-  ${CMAKE_SOURCE_DIR}/src
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(radicc_radiko PUBLIC radicc_utils)
 
@@ -45,48 +53,40 @@ add_library(radicc_recording
   src/core/radiko_recorder.cpp
 )
 target_include_directories(radicc_recording PUBLIC
-  ${CMAKE_SOURCE_DIR}
-  ${CMAKE_SOURCE_DIR}/src
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(radicc_recording PUBLIC radicc_radiko)
+add_library(radicc::core ALIAS radicc_recording)
 
-add_library(radicc_cli
-  src/app/record_command.cpp
-)
-target_include_directories(radicc_cli PUBLIC
-  ${CMAKE_SOURCE_DIR}
-  ${CMAKE_SOURCE_DIR}/src
-)
-target_link_libraries(radicc_cli PUBLIC radicc_recording)
+if(RADICC_BUILD_CLI)
+  add_library(radicc_cli
+    src/app/list_command.cpp
+    src/app/record_command.cpp
+    src/cli/arguments.cpp
+  )
+  target_include_directories(radicc_cli PUBLIC
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src>
+  )
+  target_link_libraries(radicc_cli PUBLIC radicc::core)
 
-add_executable(radicc
-  src/main.cpp
-)
-target_include_directories(radicc PRIVATE
-  ${CMAKE_SOURCE_DIR}
-  ${CMAKE_SOURCE_DIR}/src
-)
-target_link_libraries(radicc PRIVATE radicc_cli)
-
-add_executable(radicc-server
-  src/server/main.cpp
-)
-target_include_directories(radicc-server PRIVATE
-  ${CMAKE_SOURCE_DIR}
-  ${CMAKE_SOURCE_DIR}/src
-)
-target_link_libraries(radicc-server PRIVATE radicc_recording)
+  add_executable(radicc src/main.cpp)
+  target_include_directories(radicc PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(radicc PRIVATE radicc_cli)
+endif()
 
 # Build metadata (similar to karing)
 execute_process(
-  COMMAND git -C ${CMAKE_SOURCE_DIR} describe --tags --always --dirty
+  COMMAND git -C ${PROJECT_SOURCE_DIR} describe --tags --always --dirty
   OUTPUT_VARIABLE RADICC_GIT_DESCRIBE
   OUTPUT_STRIP_TRAILING_WHITESPACE
   ERROR_QUIET
 )
 if(NOT RADICC_GIT_DESCRIBE)
   execute_process(
-    COMMAND git -C ${CMAKE_SOURCE_DIR} rev-parse --short=12 HEAD
+    COMMAND git -C ${PROJECT_SOURCE_DIR} rev-parse --short=12 HEAD
     OUTPUT_VARIABLE RADICC_GIT_DESCRIBE
     OUTPUT_STRIP_TRAILING_WHITESPACE
     ERROR_QUIET
@@ -96,31 +96,24 @@ if(NOT RADICC_GIT_DESCRIBE)
   set(RADICC_GIT_DESCRIBE "unknown")
 endif()
 string(TIMESTAMP RADICC_BUILD_TIME_UTC "%Y-%m-%dT%H:%M:%SZ" UTC)
-target_compile_definitions(radicc PRIVATE
-  RADICC_GIT_REV=\"${RADICC_GIT_DESCRIBE}\"
-  RADICC_BUILD_TIME=\"${RADICC_BUILD_TIME_UTC}\"
-  RADICC_CXX_STANDARD=${CMAKE_CXX_STANDARD}
-  RADICC_BUILD_TYPE=\"${CMAKE_BUILD_TYPE}\"
-)
+if(RADICC_BUILD_CLI)
+  target_compile_definitions(radicc PRIVATE
+    RADICC_VERSION=\"${PROJECT_VERSION}\"
+    RADICC_GIT_REV=\"${RADICC_GIT_DESCRIBE}\"
+    RADICC_BUILD_TIME=\"${RADICC_BUILD_TIME_UTC}\"
+    RADICC_CXX_STANDARD=${CMAKE_CXX_STANDARD}
+    RADICC_BUILD_TYPE=\"${CMAKE_BUILD_TYPE}\"
+  )
+endif()
 
 
 # Install rules
-include(GNUInstallDirs)
-install(TARGETS radicc radicc-server RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES config/radicc.toml.example config/env.example DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/radicc)
-install(
-  FILES
-    LICENSE
-    README.md
-    README-ja.md
-    THIRD_PARTY_NOTICES.md
-  DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/radicc
-)
-add_executable(radicc_fetch
-  src/tools/fetch.cpp
-)
-target_include_directories(radicc_fetch PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(radicc_fetch PRIVATE radicc_utils)
+if(PROJECT_IS_TOP_LEVEL AND RADICC_BUILD_CLI)
+  install(TARGETS radicc RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(FILES config/radicc.toml.example config/env.example DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/radicc)
+  install(FILES LICENSE README.md README-ja.md THIRD_PARTY_NOTICES.md
+    DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/radicc)
+endif()
 option(RADICC_USE_LIBAV "Use FFmpeg libav* libraries (default ON)" ON)
 
 if (RADICC_USE_LIBAV)
@@ -227,18 +220,18 @@ if (RADICC_USE_LIBAV)
 
   message(STATUS "libav* found; enabling library-based recorder (default)")
   target_compile_definitions(radicc_recording PRIVATE USE_LIBAV)
-  target_link_libraries(radicc_recording PRIVATE radicc_ffmpeg)
+  target_link_libraries(radicc_recording PUBLIC radicc_ffmpeg)
 else()
   message(FATAL_ERROR "CLI recorder has been deprecated. Build with RADICC_USE_LIBAV=ON (default).")
 endif()
 
-if(BUILD_TESTING)
+if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
   add_executable(radicc_tests
     tests/app_tests.cpp
   )
   target_include_directories(radicc_tests PRIVATE
-    ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/src
   )
   target_link_libraries(radicc_tests PRIVATE radicc_radiko)
   add_test(NAME radicc_tests COMMAND radicc_tests)

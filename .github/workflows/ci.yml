@@ -34,7 +34,7 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
-        run: cmake --build build --target radicc radicc-server radicc_tests --parallel
+        run: cmake --build build --target radicc radicc_tests --parallel
 
       - name: Test
         run: ctest --test-dir build --output-on-failure

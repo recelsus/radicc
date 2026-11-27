@@ -3,6 +3,7 @@
 #include "app/list_command.h"
 #include "app/record_command.h"
 #include "cli/arguments.h"
+#include "version.h"
 
 #include <iostream>
 #include <string>
@@ -30,6 +31,10 @@ int main(int argc, char* argv[]) {
     const std::string command = argv[1];
     if (command == "--help" || command == "-h") {
       show_usage(program_name);
+      return 0;
+    }
+    if (command == "--version" || command == "-v") {
+      std::cout << "radicc " << RADICC_VERSION << " (" << RADICC_GIT_REV << ")\n";
       return 0;
     }
     if (command != "rec" && command != "fetch" && command != "list") {

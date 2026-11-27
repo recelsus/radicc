@@ -61,6 +61,8 @@ void show_usage(const std::string& program_name, const std::string& command) {
       << "  " << program_name << " list --station-id JORF --date 20260322\n"
       << "\n"
       << "Use `<command> --help` for command-specific options.\n";
+  std::cout << "  -v, --version           Show version\n"
+            << "  -h, --help              Show this help\n";
 }
 
 void parse_arguments(

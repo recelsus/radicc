@@ -30,6 +30,19 @@ make -j
 
 The build fails if libav* are not found (CLI fallback is removed).
 
+The root `compile_commands.json` points to the active top-level CMake build directory.
+
+## Library Integration
+
+The recording code is available to another CMake project as `radicc::core`. Add this repository with `add_subdirectory` or `FetchContent`, then link the target:
+
+```cmake
+add_subdirectory(path/to/radicc)
+target_link_libraries(your_server PRIVATE radicc::core)
+```
+
+Include `service/record_service.h` and call `radicc::execute_record_request(options)` with a `radicc::CommandOptions`. Set `options.url` for a one-off recording, or `options.fetch_only = true` to resolve without recording. The function returns paths and programme metadata and throws `radicc::RadiccError` for application errors. The library requires FFmpeg and the `curl` executable at runtime. HTTP handling and server deployment belong in the consuming project.
+
 ## .env (optional)
 
 Radiko login settings are optional. Search order:
@@ -103,7 +116,7 @@ Parent directories are created automatically. A subdirectory is created only whe
 
 ## Docker CLI
 
-Use the CLI image when the host cannot install FFmpeg libraries. The existing `docker/Dockerfile` remains dedicated to `radicc-server`; the CLI image uses `docker/Dockerfile.cli`.
+Use the CLI image when the host cannot install FFmpeg libraries. It uses `docker/Dockerfile.cli`.
 
 Using the GHCR image:
 
@@ -198,50 +211,11 @@ List one day of programs for a station.
 - `--date <YYYYMMDD>`: target date, max one day
 - `--json`: print raw JSON array
 
+Global options: `-h, --help` and `-v, --version`.
+
 ## Notes
 
 - Album is always the resolved title; artist is pfm (fetched when available, empty otherwise).
 - Library logging is reduced to errors to avoid noisy per-segment messages.
 - Radicc is MIT licensed. FFmpeg remains an external dependency under its own licence terms.
-- See `FLOW.md` and `FLOW-ja.md` for detailed flow, required/optional fields, and priorities.
-
-## Server
-
-`radicc-server` is a small HTTP wrapper intended for personal use.
-
-Start:
-```bash
-./radicc-server --port 8080
-```
-
-Health check:
-```bash
-curl http://127.0.0.1:8080/health
-```
-
-Record request:
-```bash
-curl -X POST \
-  -H 'Content-Type: application/json' \
-  -d '{"url":"https://radiko.jp/#!/ts/STATION/YYYYMMDDHHMMSS","date_offset":1}' \
-  http://127.0.0.1:8080/record
-```
-
-Example response:
-```json
-{
-  "status": "done",
-  "job_id": "d18b6740d8fb41d2",
-  "download_url": "/download/d18b6740d8fb41d2",
-  "filepath": "/path/to/file.m4a",
-  "output_file": "file.m4a",
-  "title": "Program Title",
-  "start_time": "20260329000000",
-  "end_time": "20260329003000"
-}
-```
-
-Download:
-```bash
-curl -OJ http://127.0.0.1:8080/download/d18b6740d8fb41d2
-```
+- The HTTP server is intended to live in a separate repository that links `radicc::core`.
