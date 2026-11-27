@@ -43,74 +43,50 @@ target_link_libraries(your_server PRIVATE radicc::core)
 
 Include `service/record_service.h` and call `radicc::execute_record_request(options)` with a `radicc::CommandOptions`. Set `options.url` for a one-off recording, or `options.fetch_only = true` to resolve without recording. The function returns paths and programme metadata and throws `radicc::RadiccError` for application errors. The library requires FFmpeg and the `curl` executable at runtime. HTTP handling and server deployment belong in the consuming project.
 
-## .env (optional)
+## Environment Variables
 
-Radiko login settings are optional. Search order:
-
-1. `$XDG_CONFIG_HOME/radicc`
-2. `~/.config/radicc`
+Pass optional Radiko credentials and the default output directory through process environment variables:
 
 ```bash
-RADIKO_USER=you@example.com
-RADIKO_PASS=yourpassword
-```
-
-Example environment variable:
-
-```bash
+export RADIKO_USER=you@example.com
+export RADIKO_PASS=yourpassword
 export RADICC_DIR="$HOME/Radiko/"
 ```
 
-`RADICC_DIR` is the default output root when no higher-priority path is provided.
+`RADICC_DIR` is the default output root when `-o` is absent. Radicc does not read `env` or `.env` files. The configuration directory is used only for programme `.conf` files.
 
-## TOML (recurring)
+After a successful login, Radicc checks the `timefreeplus` entitlement in the login response or the member login-check response. A confirmed entitlement selects 30 days; otherwise Radicc uses 7 days. No plan setting is needed. A broadcast outside that range produces a specific range error. An excluded programme may still fail for another reason. [Radiko's help](https://help.radiko.jp/--67aeb822b872f9ca816d8519) describes the 7-day and 30-day plans.
 
-Minimal fields are `title` (section name) and `station`.
+## Programme Config
 
-- Global: `base_dir` sets a common output root for all entries
-- Per-entry: `dir` is a subdirectory under `base_dir`
-- Per-entry: `filename` is the filename base; `-YYYYMMDD.m4a` is appended automatically
-- Per-entry: `date_offset` adjusts the filename date only
-- Per-entry: `img` / `pfm` are fallbacks used only if not fetched
+Put one programme in each `.conf` file under `$XDG_CONFIG_HOME/radicc/`, or `~/.config/radicc/` when `XDG_CONFIG_HOME` is unset. All `.conf` files in that directory are read for `rec -t/-i` and `fetch -t/-i`. The filename is only a human label; lookup uses the `name` or `id` field. Other extensions are ignored.
 
-```toml
-base_dir = "$HOME/Radiko"
-
-[example]            # select via -t example
-id = "my-program"    # or select via -i my-program
-title = "Program Title"
-station = "JORF"
-img = ""             # used only if no image fetched
-pfm = ""             # used only if no pfm fetched
-date_offset = 0      # adjust filename date only (days; e.g., 1)
-dir = ""             # subdirectory under base_dir; only used when explicitly set
-filename = ""        # defaults to <title>-YYYYMMDD.m4a (suffix always appended)
+```text
+# ~/.config/radicc/anything.conf
+name: Program Title
+station: JORF
+id: my-program
+dir: Program Title
+date_offset: 0
+pfm:
+img:
 ```
 
-- Discovery: `title + station` → weekly XML → nearest past entry (to <= now)
-- Fetched: `id/title/pfm/ft/to/img`. Save-time priority: pfm/img → fetched > TOML; dir/filename → TOML if present; album is always title.
+`name` and `station` are required. `id`, `dir`, `date_offset`, `pfm`, and `img` are optional. `dir` is a subdirectory of the output root; `date_offset` is a non-negative integer that shifts only an automatically generated filename's date. Non-empty `pfm` and `img` values take precedence over programme data. Use `-t "Program Title"` to select by name or `-i my-program` to select by id. Duplicate matches are errors. Blank lines and full-line `#` comments are allowed. Values may be bare or enclosed in matching single or double quotes. Unknown or duplicate keys are errors.
+
+The programme is discovered by `name + station` in the weekly schedule, using the nearest completed broadcast. URL mode does not read programme files.
+
+Use `-1w`, `-2w`, `-3w`, or `-4w` with `rec` or `fetch` and a programme `name` or `id` to select an earlier weekly broadcast. The offset is measured from the latest completed broadcast, not from today. Radicc checks the expected date and adjacent programme dates and accepts the closest matching title within one day of the expected start. A missing week is an error. A broadcast outside the available timefree range is reported separately. These flags cannot be combined with `--url`.
 
 ## Output Path Priority
 
-Output root/path is resolved in this order:
+The output directory is resolved in this order:
 
-1. `-o` explicit path
-2. TOML global `base_dir`
-3. `RADICC_DIR`
-4. current directory `./`
+1. `-o` directory
+2. `RADICC_DIR`
+3. current directory `./`
 
-Examples:
-
-- `-o my_pick`
-  Writes under the default output root as `my_pick-YYYYMMDD.m4a`
-- `-o ./`
-  Writes in the current directory
-- `-o ./file.m4a`
-  Writes exactly to `./file.m4a`
-- `-o /path/to/file.m4a`
-  Writes exactly to that file path
-
-Parent directories are created automatically. A subdirectory is created only when `dir` or a directory path in `-o` is explicitly provided.
+The configured `dir`, when present, is appended as a subdirectory. The default filename is `<programme name>-YYYYMMDD.m4a`. Use `-f` to provide a filename; `.m4a` is added when omitted. `-f` does not accept a path, and `date_offset` does not change an explicit filename. Parent directories are created automatically.
 
 ## Subcommands
 
@@ -130,7 +106,7 @@ Pass credentials through environment variables:
 
 ```bash
 RADIKO_USER=you@example.com RADIKO_PASS=yourpassword \
-docker compose -f docker/docker-compose.cli.yml run --rm radicc-cli rec -t example
+docker compose -f docker/docker-compose.cli.yml run --rm radicc-cli rec -i my-program
 ```
 
 Building locally:
@@ -145,7 +121,7 @@ docker run --rm \
   radicc-cli rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000'
 ```
 
-If you use config files, mount `config/radicc.toml` or `config/.env` at `/home/app/.config/radicc` in the container. `docker/docker-compose.cli.yml` mounts `config/` and `recordings/` by default.
+If you use programme files, mount the directory containing `.conf` files at `/home/app/.config/radicc` in the container. `docker/docker-compose.cli.yml` mounts the repository's `config/` and `recordings/` directories by default. Pass credentials with environment variables.
 
 ```bash
 docker run --rm \
@@ -155,15 +131,16 @@ docker run --rm \
   -e RADICC_DIR=/recordings \
   -v "$PWD/config:/home/app/.config/radicc:ro" \
   -v "$PWD/recordings:/recordings" \
-  radicc-cli rec -t example
+  radicc-cli rec -i my-program
 ```
 
 ### `rec`
 
-Record a program from TOML or a Radiko timeshift URL.
+Record a programme from a `.conf` file or a Radiko timeshift URL.
 
 ```bash
-./radicc rec -t example
+./radicc rec -i my-program
+./radicc rec -i my-program -1w
 ./radicc rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000'
 ./radicc rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000' --date-offset 1
 ```
@@ -173,7 +150,8 @@ Record a program from TOML or a Radiko timeshift URL.
 Resolve program info without recording. This is the old `--fetch` behavior.
 
 ```bash
-./radicc fetch -t example
+./radicc fetch -i my-program
+./radicc fetch -t 'Program Title' -2w
 ./radicc fetch --url 'https://radiko.jp/#!/ts/FMO/20250920140000'
 ./radicc fetch --url 'https://radiko.jp/#!/ts/FMO/20250920140000' --json
 ```
@@ -197,12 +175,13 @@ List one day of programs for a station.
 
 ### `rec` / `fetch`
 
-- `-t, --target <section>`: select TOML section
-- `-i, --id <id>`: select by `id` in TOML
+- `-t, --target <name>`: select by the `.conf` `name` field
+- `-i, --id <id>`: select by the `.conf` `id` field
 - `-u, --url <url>`: one-off URL mode
-- `-o, --output <name-or-path>`: filename base, directory override, or explicit file path
-- `-d, --duration <min>`: override duration in minutes
+- `-o, --output <dir>`: output directory
+- `-f, --filename <name>`: output filename
 - `--date-offset <days>`: shift the filename date backward
+- `-1w` ... `-4w`: select the broadcast 1–4 weeks before the latest completed broadcast
 - `--json`: print resolved result as JSON
 
 ### `list`
@@ -215,7 +194,7 @@ Global options: `-h, --help` and `-v, --version`.
 
 ## Notes
 
-- Album is always the resolved title; artist is pfm (fetched when available, empty otherwise).
+- Album is always the resolved title; artist is the configured `pfm` when set, or the fetched value otherwise.
 - Library logging is reduced to errors to avoid noisy per-segment messages.
 - Radicc is MIT licensed. FFmpeg remains an external dependency under its own licence terms.
 - The HTTP server is intended to live in a separate repository that links `radicc::core`.

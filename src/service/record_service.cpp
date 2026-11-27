@@ -5,7 +5,7 @@
 #include "core/radiko_recorder.h"
 #include "core/radiko_stream.h"
 #include "utils/date.h"
-#include "utils/env_loader.h"
+#include "utils/environment.h"
 
 #include <iostream>
 #include <optional>
@@ -14,15 +14,6 @@
 namespace radicc {
 
 RecordExecutionResult execute_record_request(const CommandOptions& options) {
-  if (options.json_output) {
-#if defined(_WIN32)
-    _putenv_s("RADICC_SUPPRESS_ENV_LOG", "1");
-#else
-    setenv("RADICC_SUPPRESS_ENV_LOG", "1", 1);
-#endif
-  }
-
-  load_env_from_file();
   std::string radiko_user, radiko_pass, output_dir;
   if (!check_radiko_credentials(radiko_user, radiko_pass, output_dir) && !options.json_output) {
     std::cerr << "No Radiko credentials found. Proceeding without login." << std::endl;
@@ -56,7 +47,7 @@ RecordExecutionResult execute_record_request(const CommandOptions& options) {
   std::cerr << "Resolved recording: station=" << result.resolved.station_id
             << ", duration_minutes=" << result.resolved.duration << std::endl;
   result.paths = resolve_output_paths(
-      output_dir, options.output, result.resolved.title, result.resolved.dir_name,
+      output_dir, options.output, options.filename, result.resolved.title, result.resolved.dir_name,
       result.resolved.datetime, result.resolved.date_offset);
   result.start_time = generate_14digit_datetime(result.resolved.datetime, 0);
   result.end_time = generate_14digit_datetime(result.resolved.datetime, result.resolved.duration);

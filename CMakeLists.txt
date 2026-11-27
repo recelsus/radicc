@@ -22,7 +22,7 @@ add_library(radicc_utils
   src/core/radiko_http.cpp
   src/utils/base64.cpp
   src/utils/date.cpp
-  src/utils/env_loader.cpp
+  src/utils/environment.cpp
 )
 target_include_directories(radicc_utils PUBLIC
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
@@ -110,7 +110,6 @@ endif()
 # Install rules
 if(PROJECT_IS_TOP_LEVEL AND RADICC_BUILD_CLI)
   install(TARGETS radicc RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-  install(FILES config/env.example DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/radicc)
   install(FILES LICENSE README.md README-ja.md THIRD_PARTY_NOTICES.md
     DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/radicc)
 endif()

@@ -17,6 +17,7 @@ struct OutputPaths {
 OutputPaths resolve_output_paths(
     const std::string& default_output_dir,
     const std::string& output_option,
+    const std::string& filename_option,
     const std::string& title,
     const std::string& dir_name,
     const std::array<std::string, 3>& datetime,

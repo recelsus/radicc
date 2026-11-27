@@ -17,13 +17,3 @@ FFmpeg is distributed under its own licence terms. See:
 
 - https://ffmpeg.org/legal.html
 - https://ffmpeg.org/
-
-## toml++
-
-Radicc includes the single-header distribution of toml++ in `third_party/tomlplusplus/toml.hpp`.
-
-toml++ is licensed under the MIT License.
-
-Project:
-
-- https://github.com/marzer/tomlplusplus

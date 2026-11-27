@@ -58,8 +58,6 @@ void apply_program_config(const CommandOptions& options, ResolvedRecord& resolve
   resolved.station_id = config.station;
   resolved.title = decode_xml_entities(config.name);
   resolved.dir_name = config.dir;
-  resolved.pfm = config.pfm;
-  resolved.image_url = config.img;
   if (!options.date_offset_set) resolved.date_offset = config.date_offset;
 
   auto latest = find_nearest_weekly_program_info(resolved.station_id, resolved.title);
@@ -75,8 +73,8 @@ void apply_program_config(const CommandOptions& options, ResolvedRecord& resolve
         + " week(s) before the latest completed broadcast.");
   }
   validate_program_age(info->ft, max_timefree_days);
-  if (!info->image_url.empty()) resolved.image_url = info->image_url;
-  if (!info->pfm.empty()) resolved.pfm = info->pfm;
+  resolved.image_url = config.img.empty() ? info->image_url : config.img;
+  resolved.pfm = config.pfm.empty() ? info->pfm : config.pfm;
   if (info->ft.size() == 14 && info->to.size() == 14) {
     resolved.datetime = {info->ft.substr(0, 4), info->ft.substr(4, 4), info->ft.substr(8)};
     resolved.duration = diff_minutes(info->ft, info->to);
@@ -108,7 +106,6 @@ ResolvedRecord resolve_record_command(const CommandOptions& options, int max_tim
   ResolvedRecord resolved;
   resolved.json_output = options.json_output;
   resolved.fetch_only = options.fetch_only;
-  resolved.duration = options.duration;
   resolved.date_offset = options.date_offset;
 
   if (!options.url.empty()) {
@@ -116,8 +113,6 @@ ResolvedRecord resolve_record_command(const CommandOptions& options, int max_tim
   } else {
     apply_program_config(options, resolved, max_timefree_days);
   }
-
-  if (options.duration > 0) resolved.duration = options.duration;
 
   if (!has_datetime_components(resolved.datetime)) {
     print_error_and_exit("Failed to resolve broadcast datetime. Check network connectivity or schedule data.");

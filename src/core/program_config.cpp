@@ -1,7 +1,7 @@
 #include "core/program_config.h"
 
 #include "app/common.h"
-#include "utils/env_loader.h"
+#include "utils/environment.h"
 
 #include <algorithm>
 #include <charconv>
@@ -87,7 +87,7 @@ ProgramConfig parse_program_file(const std::filesystem::path& path) {
 }  // namespace
 
 std::filesystem::path get_program_config_directory() {
-  return std::filesystem::path(get_config_path_for_env("")).lexically_normal();
+  return std::filesystem::path(get_config_directory()).lexically_normal();
 }
 
 std::vector<ProgramConfig> load_program_configs(const std::filesystem::path& config_dir) {

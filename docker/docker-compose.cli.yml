@@ -12,6 +12,6 @@ services:
       RADIKO_USER: ${RADIKO_USER:-}
       RADIKO_PASS: ${RADIKO_PASS:-}
     volumes:
-      - ./config:/home/app/.config/radicc:ro
-      - ./recordings:/recordings
+      - ../config:/home/app/.config/radicc:ro
+      - ../recordings:/recordings
     working_dir: /recordings

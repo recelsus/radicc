@@ -31,6 +31,7 @@ void test_output_path_sanitizes_generated_names() {
   const auto paths = radicc::resolve_output_paths(
       "/recordings/",
       "",
+      "",
       "A/B:C*?\"<>|.",
       "Dir/Name:",
       datetime,
@@ -46,6 +47,7 @@ void test_output_path_keeps_apostrophe() {
   const auto paths = radicc::resolve_output_paths(
       "/recordings/",
       "",
+      "",
       "モーニング娘。'26井上春華のはるさんち",
       "井上春華のはるさんち",
       datetime,
@@ -59,12 +61,33 @@ void test_output_path_date_offset() {
   const auto paths = radicc::resolve_output_paths(
       "/recordings/",
       "",
+      "",
       "宮本佳林の雑談ラジオ",
       "",
       datetime,
       1);
 
   require(paths.filename == "宮本佳林の雑談ラジオ-20260710.m4a");
+}
+
+void test_separate_output_dir_and_filename() {
+  const std::array<std::string, 3> datetime = {"2026", "0711", "003000"};
+  const auto paths = radicc::resolve_output_paths(
+      "/recordings/", "archive", "guest.m4a", "Programme", "Weekly", datetime, 1);
+  require(paths.output_path == "archive/Weekly/guest.m4a");
+  require(paths.filename == "guest.m4a");
+
+  const auto added_extension = radicc::resolve_output_paths(
+      "/recordings/", "", "guest", "Programme", "", datetime, 1);
+  require(added_extension.output_path == "/recordings/guest.m4a");
+
+  bool rejected_path = false;
+  try {
+    radicc::resolve_output_paths("./", "", "archive/guest.m4a", "Programme", "", datetime, 0);
+  } catch (const radicc::RadiccError&) {
+    rejected_path = true;
+  }
+  require(rejected_path);
 }
 
 void test_program_configs() {
@@ -176,6 +199,7 @@ int main() {
   test_output_path_sanitizes_generated_names();
   test_output_path_keeps_apostrophe();
   test_output_path_date_offset();
+  test_separate_output_dir_and_filename();
   test_program_configs();
   test_week_offset_selection();
   test_timefree_range();
