@@ -21,6 +21,8 @@
 #include <string>
 #include <vector>
 
+#include <unistd.h>
+
 namespace {
 
 void require(bool condition) {
@@ -132,6 +134,37 @@ void test_separate_output_dir_and_filename() {
   }));
 }
 
+void test_output_directory_writable_check() {
+  const auto root = std::filesystem::temp_directory_path()
+      / ("radicc-write-test-" + std::to_string(std::random_device{}()));
+  std::filesystem::create_directory(root);
+
+  radicc::ensure_output_directory_writable(root.string());
+  // A missing subdirectory is checked through its nearest existing ancestor and not created.
+  radicc::ensure_output_directory_writable((root / "new" / "nested").string() + "/");
+  require(!std::filesystem::exists(root / "new"));
+  require(std::filesystem::is_empty(root));
+
+  std::ofstream(root / "file") << "x";
+  require(throws_radicc_error([&] { radicc::ensure_output_directory_writable((root / "file").string()); }));
+  require(throws_radicc_error([&] {
+    radicc::ensure_output_directory_writable((root / "file" / "sub").string());
+  }));
+
+  if (geteuid() != 0) {
+    const auto locked = root / "locked";
+    std::filesystem::create_directory(locked);
+    std::filesystem::permissions(locked, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    const bool rejected = throws_radicc_error([&] { radicc::ensure_output_directory_writable(locked.string()); });
+    const bool rejected_child = throws_radicc_error([&] {
+      radicc::ensure_output_directory_writable((locked / "dir").string());
+    });
+    std::filesystem::permissions(locked, std::filesystem::perms::owner_all);
+    require(rejected && rejected_child);
+  }
+  std::filesystem::remove_all(root);
+}
+
 void test_failed_recording_preserves_output() {
   const auto output_dir = std::filesystem::temp_directory_path()
       / ("radicc-record-test-" + std::to_string(std::random_device{}()));
@@ -143,7 +176,13 @@ void test_failed_recording_preserves_output() {
   radicc::RadikoStreamSource source;
   source.chunks.push_back({(output_dir / "missing.aac").string(), 1});
   plan.sources.push_back(std::move(source));
-  require(!radicc::record_radiko(plan, output_path.string(), {}));
+  std::string message;
+  try {
+    radicc::record_radiko(plan, output_path.string(), {});
+  } catch (const radicc::RadiccError& error) {
+    message = error.what();
+  }
+  require(message.find("Failed to record the broadcast: avformat_open_input failed") != std::string::npos);
 
   std::ifstream saved(output_path);
   std::string content;
@@ -155,6 +194,22 @@ void test_failed_recording_preserves_output() {
     ++entry_count;
   }
   require(entry_count == 1);
+
+  // A temporary file that cannot be created is reported like any other recording failure.
+  if (geteuid() != 0) {
+    const auto locked_dir = output_dir / "locked";
+    std::filesystem::create_directory(locked_dir);
+    std::filesystem::permissions(locked_dir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    std::string prepare_message;
+    try {
+      radicc::record_radiko(plan, (locked_dir / "new.m4a").string(), {});
+    } catch (const radicc::RadiccError& error) {
+      prepare_message = error.what();
+    }
+    std::filesystem::permissions(locked_dir, std::filesystem::perms::owner_all);
+    require(prepare_message.find("Failed to prepare the recording: cannot create") != std::string::npos);
+    require(std::filesystem::is_empty(locked_dir));
+  }
   std::filesystem::remove_all(output_dir);
 }
 
@@ -311,6 +366,7 @@ int main() {
   test_output_path_keeps_apostrophe();
   test_output_path_date_offset();
   test_separate_output_dir_and_filename();
+  test_output_directory_writable_check();
   test_failed_recording_preserves_output();
   test_program_configs();
   test_week_offset_selection();

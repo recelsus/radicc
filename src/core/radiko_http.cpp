@@ -1,6 +1,8 @@
 #include "core/radiko_http.h"
 
 #include <cerrno>
+#include <string_view>
+#include <utility>
 
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -8,6 +10,21 @@
 
 namespace radicc {
 namespace {
+
+int extract_http_status(std::string& output) {
+  constexpr std::string_view marker = "\nRADICC_HTTP_STATUS:";
+  const std::size_t position = output.rfind(marker);
+  if (position == std::string::npos || output.size() != position + marker.size() + 4
+      || output.back() != '\n') return 0;
+
+  int status = 0;
+  for (std::size_t index = position + marker.size(); index < position + marker.size() + 3; ++index) {
+    if (output[index] < '0' || output[index] > '9') return 0;
+    status = status * 10 + (output[index] - '0');
+  }
+  output.erase(position);
+  return status;
+}
 
 void close_pipe(int fds[2]) {
   close(fds[0]);
@@ -103,8 +120,11 @@ std::optional<std::string> curl_text(const std::vector<std::string>& args, const
   return result;
 }
 
-std::optional<std::string> curl_get_text(const std::string& url) {
-  return curl_text({
+HttpFetchResult curl_get(const std::string& url) {
+  constexpr int kCurlHttpError = 22;  // --fail and an HTTP status >= 400
+  HttpFetchResult result;
+  std::string output;
+  const int rc = run_command_capture({
       "curl",
       "--silent",
       "--show-error",
@@ -115,9 +135,25 @@ std::optional<std::string> curl_get_text(const std::string& url) {
       "--max-time", "60",
       "--retry", "2",
       "--retry-delay", "1",
-      "--retry-all-errors",
+      "--write-out", "\nRADICC_HTTP_STATUS:%{http_code}\n",
       url,
-  });
+  }, output);
+  result.http_status = extract_http_status(output);
+  if (rc == 0) {
+    if (result.http_status >= 200 && result.http_status < 400) {
+      result.status = HttpFetchStatus::ok;
+      result.body = std::move(output);
+    }
+  } else {
+    result.status = rc == kCurlHttpError ? HttpFetchStatus::http_error : HttpFetchStatus::network_error;
+  }
+  return result;
+}
+
+std::optional<std::string> curl_get_text(const std::string& url) {
+  auto result = curl_get(url);
+  if (result.status != HttpFetchStatus::ok) return std::nullopt;
+  return std::move(result.body);
 }
 
 std::string trim_crlf(std::string value) {

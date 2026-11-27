@@ -77,9 +77,7 @@ void record_resolved_programme(const RecordExecutionResult& result, const Radiko
             << ", chunks=" << chunk_count << std::endl;
 
   const RecordingMetadata metadata{resolved.pfm, resolved.title, resolved.image_url};
-  if (!record_radiko(*stream_plan, result.paths.output_path, metadata)) {
-    fail("Failed to record the broadcast.");
-  }
+  record_radiko(*stream_plan, result.paths.output_path, metadata);
 }
 
 }  // namespace
@@ -89,6 +87,12 @@ std::string programme_selector(const CommandOptions& options) {
 }
 
 RecordExecutionResult execute_record_request(const CommandOptions& options) {
+  const std::string default_output_dir = default_output_directory();
+  // Fail before logging in or fetching schedules when the recording could not be saved.
+  if (!options.fetch_only) {
+    ensure_output_directory_writable(resolve_output_root(default_output_dir, options.output));
+  }
+
   const RadikoSession session(login_if_configured(options.json_output));
   const int max_timefree_days = session.max_timefree_days();
   std::cerr << "Radiko timefree range: " << max_timefree_days << " days ("
@@ -99,10 +103,14 @@ RecordExecutionResult execute_record_request(const CommandOptions& options) {
   std::cerr << "Resolved recording: station=" << result.resolved.station_id
             << ", duration_minutes=" << result.resolved.duration << std::endl;
   result.paths = resolve_output_paths(
-      default_output_directory(), options.output, options.filename, result.resolved.title,
+      default_output_dir, options.output, options.filename, result.resolved.title,
       result.resolved.dir_name, result.resolved.ft, result.resolved.date_offset);
 
-  if (!options.fetch_only) record_resolved_programme(result, session);
+  if (!options.fetch_only) {
+    // The programme's dir subdirectory is known only now; check it before authorization.
+    ensure_output_directory_writable(result.paths.directory_path);
+    record_resolved_programme(result, session);
+  }
   return result;
 }
 

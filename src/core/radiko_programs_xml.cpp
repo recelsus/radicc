@@ -41,10 +41,24 @@ std::string find_element_text(const std::string& body, const std::string& name) 
   return decode_xml_entities(body.substr(content_start, value_end - content_start));
 }
 
-std::optional<std::vector<ProgramEventInfo>> fetch_programs(const std::string& url) {
-  const auto xml = curl_get_text(url);
-  if (!xml) return std::nullopt;
-  return parse_programs_from_xml(*xml);
+ScheduleFetchResult fetch_programs(const std::string& url) {
+  const auto response = curl_get(url);
+  ScheduleFetchResult result;
+  switch (response.status) {
+    case HttpFetchStatus::ok:
+      result.status = ScheduleFetchStatus::ok;
+      result.programs = parse_programs_from_xml(response.body);
+      break;
+    case HttpFetchStatus::http_error:
+      result.status = response.http_status >= 400 && response.http_status < 500
+          && response.http_status != 408 && response.http_status != 429
+          ? ScheduleFetchStatus::rejected : ScheduleFetchStatus::http_error;
+      break;
+    case HttpFetchStatus::network_error:
+      result.status = ScheduleFetchStatus::unreachable;
+      break;
+  }
+  return result;
 }
 
 }  // namespace
@@ -81,14 +95,13 @@ std::vector<ProgramEventInfo> parse_programs_from_xml(const std::string& xml) {
   return programs;
 }
 
-std::optional<std::vector<ProgramEventInfo>> fetch_daily_programs(
-    const std::string& station_id, const std::string& yyyymmdd) {
-  if (station_id.empty() || !is_valid_date8(yyyymmdd)) return std::nullopt;
+ScheduleFetchResult fetch_daily_programs(const std::string& station_id, const std::string& yyyymmdd) {
+  if (station_id.empty() || !is_valid_date8(yyyymmdd)) return {};
   return fetch_programs("https://radiko.jp/v3/program/station/date/" + yyyymmdd + "/" + station_id + ".xml");
 }
 
-std::optional<std::vector<ProgramEventInfo>> fetch_weekly_programs(const std::string& station_id) {
-  if (station_id.empty()) return std::nullopt;
+ScheduleFetchResult fetch_weekly_programs(const std::string& station_id) {
+  if (station_id.empty()) return {};
   return fetch_programs("https://radiko.jp/v3/program/station/weekly/" + station_id + ".xml");
 }
 

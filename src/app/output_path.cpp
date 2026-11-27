@@ -3,8 +3,15 @@
 #include "utils/date.h"
 #include "utils/error.h"
 
+#include <cerrno>
+#include <cstring>
 #include <filesystem>
+#include <random>
 #include <string_view>
+#include <system_error>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace radicc {
 namespace {
@@ -73,7 +80,43 @@ std::string build_filename(
   return sanitize_filename_component(title) + "-" + ymd + ".m4a";
 }
 
+std::filesystem::path nearest_existing_path(const std::string& directory) {
+  std::filesystem::path path = std::filesystem::absolute(directory.empty() ? "." : directory).lexically_normal();
+  std::error_code error;
+  while (!std::filesystem::exists(path, error) && path.has_relative_path()) {
+    path = path.parent_path();
+  }
+  return path;
+}
+
 }  // namespace
+
+std::string resolve_output_root(const std::string& default_output_dir, const std::string& output_option) {
+  return with_trailing_separator(output_option.empty() ? default_output_dir : output_option);
+}
+
+void ensure_output_directory_writable(const std::string& directory) {
+  const std::filesystem::path existing = nearest_existing_path(directory);
+  std::error_code error;
+  if (!std::filesystem::is_directory(existing, error)) {
+    fail("Output path is not a directory: " + existing.string());
+  }
+
+  std::random_device random;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    const std::string probe = (existing / (".radicc-write-test-" + std::to_string(random()))).string();
+    const int fd = open(probe.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+      close(fd);
+      unlink(probe.c_str());
+      return;
+    }
+    if (errno != EEXIST) {
+      fail("Output directory is not writable: " + existing.string() + ": " + std::strerror(errno));
+    }
+  }
+  fail("Could not check whether the output directory is writable: " + existing.string());
+}
 
 OutputPaths resolve_output_paths(
     const std::string& default_output_dir,
@@ -84,7 +127,7 @@ OutputPaths resolve_output_paths(
     const std::string& ft,
     int date_offset) {
   OutputPaths paths;
-  paths.output_dir = with_trailing_separator(output_option.empty() ? default_output_dir : output_option);
+  paths.output_dir = resolve_output_root(default_output_dir, output_option);
   paths.dir_name = dir_name.empty() ? std::string() : sanitize_filename_component(dir_name);
   paths.filename = build_filename(filename_option, title, ft, date_offset);
 

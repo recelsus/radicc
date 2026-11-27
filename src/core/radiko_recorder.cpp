@@ -1,5 +1,7 @@
 #include "core/radiko_recorder.h"
 
+#include "utils/error.h"
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavcodec/bsf.h>
@@ -19,6 +21,7 @@ extern "C" {
 #include <system_error>
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -51,12 +54,14 @@ using BsfPtr = std::unique_ptr<AVBSFContext, BsfDeleter>;
 constexpr int kSlotFree = 0;
 constexpr int kSlotWriting = 1;
 constexpr int kSlotReady = 2;
+constexpr std::size_t kPendingSlotCount = 16;
 struct PendingSlot {
   std::atomic<int> state{kSlotFree};
   char path[PATH_MAX] = {};
 };
-PendingSlot g_pending_slots[16];
+PendingSlot g_pending_slots[kPendingSlotCount];
 
+// Returns null when the path is too long or every slot is in use.
 PendingSlot* register_pending(const std::string& path) {
   if (path.size() >= PATH_MAX) return nullptr;
   for (auto& slot : g_pending_slots) {
@@ -83,7 +88,8 @@ std::string random_suffix() {
   return suffix;
 }
 
-// Defer CLI termination signals while a temporary file and its cleanup slot change together.
+// Defer termination signals in this thread while a temporary file and its cleanup slot
+// change together. pthread_sigmask is used because the library may run on worker threads.
 class ScopedTerminationSignalBlock {
  public:
   ScopedTerminationSignalBlock() {
@@ -92,11 +98,11 @@ class ScopedTerminationSignalBlock {
         || sigaddset(&signals, SIGINT) != 0
         || sigaddset(&signals, SIGTERM) != 0
         || sigaddset(&signals, SIGHUP) != 0) return;
-    active_ = sigprocmask(SIG_BLOCK, &signals, &previous_mask_) == 0;
+    active_ = pthread_sigmask(SIG_BLOCK, &signals, &previous_mask_) == 0;
   }
 
   ~ScopedTerminationSignalBlock() {
-    if (active_) sigprocmask(SIG_SETMASK, &previous_mask_, nullptr);
+    if (active_) pthread_sigmask(SIG_SETMASK, &previous_mask_, nullptr);
   }
 
   ScopedTerminationSignalBlock(const ScopedTerminationSignalBlock&) = delete;
@@ -111,6 +117,7 @@ class ScopedTerminationSignalBlock {
 
 // A uniquely named file beside the destination. It is created with mode 0666 so the
 // process umask applies (mkstemp would force 0600), and removed unless committed.
+// When it cannot be created, error() explains why and valid() is false.
 class TemporaryOutput {
  public:
   explicit TemporaryOutput(const std::string& target_path) {
@@ -118,26 +125,36 @@ class TemporaryOutput {
     const auto directory = parent.empty() ? std::filesystem::path(".") : parent;
     for (int attempt = 0; attempt < 16; ++attempt) {
       const std::string candidate = (directory / (".radicc-" + random_suffix() + ".m4a.part")).string();
+      if (candidate.size() >= PATH_MAX) {
+        error_ = "temporary recording path is too long: " + candidate;
+        return;
+      }
       path_ = candidate;
       ScopedTerminationSignalBlock signal_block;
       if (!signal_block.active()) {
         path_.clear();
+        error_ = "failed to block termination signals";
         return;
       }
       const int fd = open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
-      if (fd >= 0) {
-        close(fd);
-        slot_ = register_pending(path_);
-        if (!slot_) {
-          unlink(path_.c_str());
-          path_.clear();
-        }
+      if (fd < 0) {
+        const int open_error = errno;
+        path_.clear();
+        if (open_error == EEXIST) continue;
+        error_ = "cannot create " + candidate + ": " + std::strerror(open_error);
         return;
       }
-      const int open_error = errno;
-      path_.clear();
-      if (open_error != EEXIST) return;
+      close(fd);
+      slot_ = register_pending(candidate);
+      if (!slot_) {
+        unlink(candidate.c_str());
+        path_.clear();
+        error_ = "too many recordings in progress (limit " + std::to_string(kPendingSlotCount) + ")";
+        return;
+      }
+      return;
     }
+    error_ = "could not choose a unique temporary file name in " + directory.string();
   }
 
   ~TemporaryOutput() {
@@ -154,29 +171,27 @@ class TemporaryOutput {
 
   bool valid() const { return !path_.empty(); }
   const std::string& path() const { return path_; }
+  const std::string& error() const { return error_; }
 
-  bool commit(const std::string& target_path) {
+  // Moves the finished recording into place. Blocking signals is best effort: if a
+  // handler runs after the rename it only fails to unlink the old temporary path.
+  void commit(const std::string& target_path) {
     ScopedTerminationSignalBlock signal_block;
-    if (!signal_block.active()) {
-      std::cerr << "Error: Failed to block termination signals before moving the recording.\n";
-      return false;
-    }
     std::error_code error;
     std::filesystem::rename(path_, target_path, error);
-    if (error) {
-      std::cerr << "Error: Failed to move recording to " << target_path << ": "
-                << error.message() << std::endl;
-      return false;
-    }
+    if (error) fail("Failed to move the recording to " + target_path + ": " + error.message());
     unregister_pending(slot_);
     path_.clear();
-    return true;
   }
 
  private:
   std::string path_;
+  std::string error_;
   PendingSlot* slot_ = nullptr;
 };
+
+// Last libav failure on this thread, reported when every source fails.
+thread_local std::string g_last_libav_error;
 
 std::string av_error_to_string(int errnum) {
   char buf[AV_ERROR_MAX_STRING_SIZE] = {0};
@@ -185,6 +200,7 @@ std::string av_error_to_string(int errnum) {
 
 bool log_failure(const std::string& message) {
   std::cerr << "libav: " << message << "\n";
+  g_last_libav_error = message;
   return false;
 }
 
@@ -436,7 +452,7 @@ void remove_pending_recordings() noexcept {
   }
 }
 
-bool record_radiko(
+void record_radiko(
     const RadikoStreamPlan& stream_plan,
     const std::string& output_path,
     const RecordingMetadata& metadata) {
@@ -444,31 +460,27 @@ bool record_radiko(
   if (!parent.empty()) {
     std::error_code error;
     std::filesystem::create_directories(parent, error);
-    if (error) {
-      std::cerr << "Error: Failed to create directory " << parent.string() << ": " << error.message() << std::endl;
-      return false;
-    }
+    if (error) fail("Failed to create directory " + parent.string() + ": " + error.message());
   }
 
   TemporaryOutput temporary(output_path);
-  if (!temporary.valid()) {
-    std::cerr << "Error: Failed to create a temporary recording beside " << output_path << std::endl;
-    return false;
-  }
+  if (!temporary.valid()) fail("Failed to prepare the recording: " + temporary.error());
 
   // Suppress libav info logs (e.g., segment opening spam)
   av_log_set_level(AV_LOG_ERROR);
+  g_last_libav_error.clear();
   for (std::size_t source_index = 0; source_index < stream_plan.sources.size(); ++source_index) {
     const auto& source = stream_plan.sources[source_index];
     std::cerr << "libav: trying source " << source_index
               << " with " << source.chunks.size() << " chunks\n";
     if (record_source(stream_plan, source, temporary.path(), metadata)) {
-      return temporary.commit(output_path);
+      temporary.commit(output_path);
+      return;
     }
     std::cerr << "libav: source " << source_index << " failed\n";
   }
-  std::cerr << "Recording failed: no stream source could be recorded.\n";
-  return false;
+  fail("Failed to record the broadcast: "
+      + (g_last_libav_error.empty() ? std::string("no stream source is available") : g_last_libav_error));
 }
 
 } // namespace radicc

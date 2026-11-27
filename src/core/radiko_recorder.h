@@ -12,8 +12,9 @@ struct RecordingMetadata {
 };
 
 // Remuxes the stream plan into an m4a beside `output_path`, then moves it into place.
-// Failed attempts leave the destination untouched. Sources are tried in order.
-bool record_radiko(
+// Sources are tried in order. Throws RadiccError with the reason on failure; failed
+// attempts leave the destination untouched and remove their temporary file.
+void record_radiko(
     const RadikoStreamPlan& stream_plan,
     const std::string& output_path,
     const RecordingMetadata& metadata);
