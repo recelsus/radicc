@@ -8,6 +8,7 @@
 #include "utils/env_loader.h"
 
 #include <iostream>
+#include <optional>
 #include <sstream>
 
 namespace radicc {
@@ -29,12 +30,14 @@ RecordExecutionResult execute_record_request(const CommandOptions& options) {
 
   std::string session_id;
   bool is_areafree = false;
+  std::optional<bool> has_timefree30;
   if (!radiko_user.empty() && !radiko_pass.empty()) {
     std::cerr << "Radiko credentials found; attempting login." << std::endl;
     auto login = login_to_radiko(radiko_user, radiko_pass);
     if (login) {
       session_id = login->session_id;
       is_areafree = login->is_areafree;
+      has_timefree30 = login->has_timefree30;
       std::cerr << "Radiko login succeeded; areafree: "
                 << (is_areafree ? "enabled" : "disabled") << std::endl;
     } else if (!options.json_output) {
@@ -45,11 +48,15 @@ RecordExecutionResult execute_record_request(const CommandOptions& options) {
   }
 
   RecordExecutionResult result;
-  result.resolved = resolve_record_command(options, 30);
+  const int max_timefree_days = has_timefree30.value_or(false) ? 30 : 7;
+  std::cerr << "Radiko timefree range: " << max_timefree_days << " days ("
+            << (has_timefree30.has_value() ? "account" : "default")
+            << ")" << std::endl;
+  result.resolved = resolve_record_command(options, max_timefree_days);
   std::cerr << "Resolved recording: station=" << result.resolved.station_id
             << ", duration_minutes=" << result.resolved.duration << std::endl;
   result.paths = resolve_output_paths(
-      output_dir, result.resolved.toml_base_dir, options.output, result.resolved.title, result.resolved.dir_name,
+      output_dir, options.output, result.resolved.title, result.resolved.dir_name,
       result.resolved.datetime, result.resolved.date_offset);
   result.start_time = generate_14digit_datetime(result.resolved.datetime, 0);
   result.end_time = generate_14digit_datetime(result.resolved.datetime, result.resolved.duration);

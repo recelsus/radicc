@@ -15,30 +15,54 @@ std::string generate_partial_key(int keyoffset, int keylength) {
 }
 
 std::optional<std::string> find_json_string(const std::string& body, const std::string& key) {
-  const std::string needle = "\"" + key + "\":\"";
+  const std::string needle = "\"" + key + "\"";
   const std::size_t pos = body.find(needle);
   if (pos == std::string::npos) return std::nullopt;
-  const std::size_t start = pos + needle.size();
+  const std::size_t colon = body.find(':', pos + needle.size());
+  if (colon == std::string::npos) return std::nullopt;
+  const std::size_t opening_quote = body.find_first_not_of(" \t\r\n", colon + 1);
+  if (opening_quote == std::string::npos || body[opening_quote] != '"') return std::nullopt;
+  const std::size_t start = opening_quote + 1;
   const std::size_t end = body.find('"', start);
   if (end == std::string::npos) return std::nullopt;
   return body.substr(start, end - start);
 }
 
-std::optional<bool> find_json_boolish(const std::string& body, const std::string& key) {
-  if (const auto value = find_json_string(body, key)) {
-    if (*value == "1" || *value == "true") return true;
-    if (*value == "0" || *value == "false") return false;
-  }
+bool has_success_status(const std::string& body) {
+  if (find_json_string(body, "status") == "200") return true;
+  const std::size_t pos = body.find("\"status\"");
+  if (pos == std::string::npos) return false;
+  const std::size_t colon = body.find(':', pos + 8);
+  if (colon == std::string::npos) return false;
+  const std::size_t start = body.find_first_not_of(" \t\r\n", colon + 1);
+  return start != std::string::npos && body.compare(start, 3, "200") == 0;
+}
 
-  const std::string needle = "\"" + key + "\":";
+std::optional<bool> find_json_boolish(const std::string& body, const std::string& key) {
+  const std::string needle = "\"" + key + "\"";
   const std::size_t pos = body.find(needle);
   if (pos == std::string::npos) return std::nullopt;
-  const std::size_t start = pos + needle.size();
-  if (body.compare(start, 1, "1") == 0) return true;
-  if (body.compare(start, 1, "0") == 0) return false;
+  std::size_t start = body.find(':', pos + needle.size());
+  if (start == std::string::npos) return std::nullopt;
+  ++start;
+  while (start < body.size() && std::isspace(static_cast<unsigned char>(body[start]))) ++start;
+  const bool quoted = start < body.size() && body[start] == '"';
+  if (quoted) ++start;
   if (body.compare(start, 4, "true") == 0) return true;
   if (body.compare(start, 5, "false") == 0) return false;
+  if (body.compare(start, 1, "1") == 0) return true;
+  if (body.compare(start, 1, "0") == 0) return false;
   return std::nullopt;
+}
+
+std::optional<bool> check_timefree30_entitlement(const std::string& session_id) {
+  const auto body = curl_text({
+      "curl", "--silent", "--show-error", "--fail",
+      "--connect-timeout", "15", "--max-time", "30",
+      "--cookie", "radiko_session=" + session_id,
+      "https://radiko.jp/ap/member/webapi/v2/member/login/check"});
+  if (!body) return std::nullopt;
+  return parse_timefree30_check_response(*body);
 }
 
 std::optional<std::string> extract_header_value(const std::string& headers, const std::string& name) {
@@ -66,6 +90,25 @@ std::optional<std::string> extract_header_value(const std::string& headers, cons
 
 }  // namespace
 
+std::optional<bool> parse_timefree30_entitlement(const std::string& body) {
+  return find_json_boolish(body, "timefreeplus");
+}
+
+std::optional<bool> parse_timefree30_check_response(const std::string& body) {
+  if (!has_success_status(body)) return std::nullopt;
+  return parse_timefree30_entitlement(body);
+}
+
+std::optional<RadikoLoginSession> parse_radiko_login_response(const std::string& body) {
+  const auto session_id = find_json_string(body, "radiko_session");
+  if (!session_id || session_id->empty()) return std::nullopt;
+  RadikoLoginSession session;
+  session.session_id = *session_id;
+  session.is_areafree = find_json_boolish(body, "areafree").value_or(false);
+  session.has_timefree30 = parse_timefree30_entitlement(body);
+  return session;
+}
+
 std::optional<RadikoLoginSession> login_to_radiko(const std::string& mail, const std::string& password) {
   if (mail.empty() || password.empty()) {
     std::cerr << "Warning: No Radiko credentials provided. Skipping login.\n";
@@ -82,15 +125,12 @@ std::optional<RadikoLoginSession> login_to_radiko(const std::string& mail, const
     return std::nullopt;
   }
 
-  auto session_id = find_json_string(*body, "radiko_session");
-  if (!session_id || session_id->empty()) {
+  auto session = parse_radiko_login_response(*body);
+  if (!session) {
     std::cerr << "Login failed: Radiko session not found.\n";
     return std::nullopt;
   }
-
-  RadikoLoginSession session;
-  session.session_id = *session_id;
-  session.is_areafree = find_json_boolish(*body, "areafree").value_or(false);
+  if (!session->has_timefree30) session->has_timefree30 = check_timefree30_entitlement(session->session_id);
   return session;
 }
 

@@ -1,7 +1,5 @@
 #include "app/output_path.h"
 
-#include <cstdlib>
-#include <algorithm>
 #include <filesystem>
 #include <iomanip>
 #include <sstream>
@@ -25,17 +23,6 @@ std::string ensure_trailing_separator(const std::filesystem::path& path) {
   if (value.empty()) value = "./";
   if (value.back() != '/') value += '/';
   return value;
-}
-
-std::string expand_output_dir(std::string value) {
-  value.erase(std::remove(value.begin(), value.end(), '"'), value.end());
-  const char* home = std::getenv("HOME");
-  if (home) {
-    std::size_t pos = value.find("$HOME");
-    if (pos != std::string::npos) value.replace(pos, 5, home);
-    if (!value.empty() && value.front() == '~') value.replace(0, 1, home);
-  }
-  return ensure_trailing_separator(std::filesystem::path(value));
 }
 
 std::string build_output_path(const std::string& output_dir, const std::string& dir_name, const std::string& filename) {
@@ -98,7 +85,6 @@ std::string build_filename(
 
 OutputPaths resolve_output_paths(
     const std::string& default_output_dir,
-    const std::string& toml_base_dir,
     const std::string& output_option,
     const std::string& title,
     const std::string& dir_name,
@@ -108,7 +94,6 @@ OutputPaths resolve_output_paths(
 
   OutputPaths paths;
   paths.output_dir = default_output_dir;
-  if (!toml_base_dir.empty() && !explicit_output_path) paths.output_dir = expand_output_dir(toml_base_dir);
   paths.dir_name = dir_name.empty() ? std::string() : sanitize_filename_component(dir_name);
   paths.filename = build_filename(output_option, title, datetime, date_offset, explicit_output_path);
 

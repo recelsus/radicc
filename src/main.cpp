@@ -14,7 +14,7 @@ int print_missing_subcommand(const std::string& program_name) {
   std::cerr << "Subcommand is required. Use one of: rec, fetch, list.\n";
   std::cerr << "Examples:\n";
   std::cerr << "  " << program_name << " rec --url https://radiko.jp/#!/ts/JORF/20260322003000\n";
-  std::cerr << "  " << program_name << " fetch -t karin-zatsudan\n";
+  std::cerr << "  " << program_name << " fetch -i karin-zatsudan\n";
   std::cerr << "  " << program_name << " list --station-id JORF\n";
   std::cerr << "Run `" << program_name << " --help` for more information.\n";
   return 1;

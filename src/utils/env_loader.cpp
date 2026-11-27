@@ -37,7 +37,7 @@ std::string parse_env_value(std::string value) {
 std::string get_config_path_for_env(const std::string& filename) {
   const char* xdg_config_home = std::getenv("XDG_CONFIG_HOME");
   std::string config_path;
-  if (xdg_config_home) {
+  if (xdg_config_home && *xdg_config_home) {
     config_path = std::string(xdg_config_home) + "/radicc";
   } else {
     const char* home = std::getenv("HOME");

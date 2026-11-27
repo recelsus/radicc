@@ -32,6 +32,18 @@ std::optional<ProgramEventInfo> find_nearest_weekly_program_info(
     const std::string& station_id,
     const std::string& title);
 
+std::optional<ProgramEventInfo> select_program_weeks_before(
+    const std::vector<ProgramEventInfo>& programs,
+    const std::string& title,
+    const std::string& latest_ft,
+    int weeks_back);
+
+std::optional<ProgramEventInfo> find_program_weeks_before(
+    const std::string& station_id,
+    const std::string& title,
+    const std::string& latest_ft,
+    int weeks_back);
+
 // Exact match by station_id and ft on weekly XML.
 std::optional<ProgramEventInfo> find_program_by_station_ft(
     const std::string& station_id,

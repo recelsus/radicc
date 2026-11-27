@@ -11,12 +11,13 @@ void show_usage(const std::string& program_name, const std::string& command) {
     std::cout
         << "Usage: " << program_name << " rec [options]\n"
         << "Options:\n"
-        << "  -t, --target <name>       TOML section name\n"
-        << "  -i, --id <id>             TOML id\n"
+        << "  -t, --target <name>       Programme name in a .conf file\n"
+        << "  -i, --id <id>             Programme id in a .conf file\n"
         << "  -u, --url <url>           Radiko timeshift URL\n"
         << "  -d, --duration <minutes>  Recording duration in minutes\n"
         << "      --date-offset <days>  Shift filename date backward\n"
         << "  -o, --output <path>       Output filename base or explicit path\n"
+        << "      -1w ... -4w          Record 1-4 weeks before latest episode\n"
         << "      --json                Print result as JSON\n"
         << "  -h, --help                Show this help\n";
     return;
@@ -26,12 +27,13 @@ void show_usage(const std::string& program_name, const std::string& command) {
     std::cout
         << "Usage: " << program_name << " fetch [options]\n"
         << "Options:\n"
-        << "  -t, --target <name>       TOML section name\n"
-        << "  -i, --id <id>             TOML id\n"
+        << "  -t, --target <name>       Programme name in a .conf file\n"
+        << "  -i, --id <id>             Programme id in a .conf file\n"
         << "  -u, --url <url>           Radiko timeshift URL\n"
         << "  -d, --duration <minutes>  Recording duration in minutes\n"
         << "      --date-offset <days>  Shift filename date backward\n"
         << "  -o, --output <path>       Output filename base or explicit path\n"
+        << "      -1w ... -4w          Resolve 1-4 weeks before latest episode\n"
         << "      --json                Print result as JSON\n"
         << "  -h, --help                Show this help\n";
     return;
@@ -57,7 +59,7 @@ void show_usage(const std::string& program_name, const std::string& command) {
       << "\n"
       << "Examples:\n"
       << "  " << program_name << " rec --url https://radiko.jp/#!/ts/JORF/20260322003000\n"
-      << "  " << program_name << " fetch -t karin-zatsudan\n"
+      << "  " << program_name << " fetch -i karin-zatsudan\n"
       << "  " << program_name << " list --station-id JORF --date 20260322\n"
       << "\n"
       << "Use `<command> --help` for command-specific options.\n";
@@ -112,10 +114,12 @@ void parse_arguments(
       }
     } else if ((arg == "--output" || arg == "-o") && i + 1 < argc) {
       options.output = argv[++i];
-    } else if ((arg == "--weekday" || arg == "-w") && i + 1 < argc) {
-      options.weekday = argv[++i];
-    } else if ((arg == "--personality" || arg == "-p") && i + 1 < argc) {
-      options.personality = argv[++i];
+    } else if (arg == "-1w" || arg == "-2w" || arg == "-3w" || arg == "-4w") {
+      if (command == "list" || options.weeks_back != 0) {
+        std::cerr << "Only one week offset can be used with rec or fetch." << std::endl;
+        std::exit(1);
+      }
+      options.weeks_back = arg[1] - '0';
     } else if (arg == "--json") {
       options.json_output = true;
     } else {
@@ -123,6 +127,10 @@ void parse_arguments(
       std::cerr << "Try --help for usage." << std::endl;
       std::exit(1);
     }
+  }
+  if (options.weeks_back != 0 && !options.url.empty()) {
+    std::cerr << "Week offsets require -t or -i, not --url." << std::endl;
+    std::exit(1);
   }
 }
 
