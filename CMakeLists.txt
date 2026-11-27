@@ -33,13 +33,13 @@ target_include_directories(radicc_utils PUBLIC
 add_library(radicc_radiko
   src/app/output_path.cpp
   src/app/record_resolver.cpp
+  src/core/program_config.cpp
   src/core/radiko_auth.cpp
   src/core/radiko_stream.cpp
   src/core/url_parser.cpp
   src/core/radiko_programs_date.cpp
   src/core/radiko_programs.cpp
   src/core/radiko_programs_xml.cpp
-  src/core/toml_parser.cpp
 )
 target_include_directories(radicc_radiko PUBLIC
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
@@ -110,7 +110,7 @@ endif()
 # Install rules
 if(PROJECT_IS_TOP_LEVEL AND RADICC_BUILD_CLI)
   install(TARGETS radicc RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-  install(FILES config/radicc.toml.example config/env.example DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/radicc)
+  install(FILES config/env.example DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/radicc)
   install(FILES LICENSE README.md README-ja.md THIRD_PARTY_NOTICES.md
     DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/radicc)
 endif()
