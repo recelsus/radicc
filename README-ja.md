@@ -6,21 +6,21 @@
 - `fetch`: 録音せず番組情報だけ解決
 - `list`: 局IDと日付で1日分の番組表を取得
 
-- TOML(定期予約)または URL(単発録音)から、Radikoタイムフリーの番組を録音してm4aを生成します。
+- 番組ごとの `.conf` または URL から、Radikoタイムフリーの番組を録音してm4aを生成します。
 - 画像(attached_pic)は可能な限り埋め込み(取得できない/不整合の場合は音声のみで継続)。
 
 ## Dependencies
 
-- FFmpeg ライブラリ（libavformat, libavcodec, libavutil）と pkg-config
-  - Arch: `sudo pacman -S ffmpeg`
-  - Ubuntu/Debian: `sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev pkg-config`
+- FFmpeg ライブラリ（libavformat, libavcodec, libavutil）、pkg-config、実行時の `curl`
+  - Arch: `sudo pacman -S ffmpeg curl`
+  - Ubuntu/Debian: `sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev pkg-config curl`
   - macOS: `brew install ffmpeg pkg-config`
 
 FFmpeg は外部の実行時依存です。Radicc は FFmpeg を vendor 化、同梱、静的リンクしません。
 配信用 package では、各 package manager の FFmpeg package に依存させます。
 
 - Homebrew: `depends_on "ffmpeg"`
-- Arch Linux/AUR: `depends=('ffmpeg')`
+- Arch Linux/AUR: `depends=('ffmpeg' 'curl')`
 
 ## Build
 
@@ -30,116 +30,129 @@ cmake .. -DCMAKE_BUILD_TYPE=Release
 make -j
 ```
 
-## Config（.env）
+ルートの `compile_commands.json` は、トップレベルの CMake ビルドディレクトリを参照します。
 
-Radikoログイン情報など(任意)を `.env` または `env` に記述します。探索場所:
+## Library Integration
 
-1. `$XDG_CONFIG_HOME/radicc`
-2. `~/.config/radicc`
+別の CMake プロジェクトでは、`add_subdirectory` または `FetchContent` でこのリポジトリを取り込み、`radicc::core` にリンクできます。
 
-例: .env
+```cmake
+add_subdirectory(path/to/radicc)
+target_link_libraries(your_server PRIVATE radicc::core)
+```
+
+公開ヘッダーは `include/radicc/` 以下のみです。
+
+| ヘッダー | 内容 |
+|---|---|
+| `<radicc/record.h>` | `RecordRequest`、`RecordResult`、`record()`、`resolve()` |
+| `<radicc/log.h>` | `LogLevel`、`LogCallback` |
+| `<radicc/error.h>` | `RadiccError` |
+| `<radicc/cancellation.h>` | `request_cancellation()`、`reset_cancellation()`、`remove_pending_recordings()` |
+
+```cpp
+#include <radicc/record.h>
+
+radicc::RecordRequest request;
+request.station_id = "JORF";            // または request.url = "https://radiko.jp/#!/ts/JORF/20260322003000"
+request.ft = "20260322003000";
+request.output_dir = "/srv/recordings";
+// request.previous_broadcasts = 2;   // 任意: 同じタイトルの 2 回前の放送（1〜30）
+request.credentials = radicc::RadikoCredentials{user, pass};  // 任意
+request.log = [](radicc::LogLevel level, const std::string& message) { /* ... */ };
+
+radicc::RecordResult result = radicc::record(request);  // または radicc::resolve(request)
+```
+
+- `record()` は録音し、`resolve()` は録音せずに同じメタデータと保存先を返します。失敗時はどちらも `radicc::RadiccError` を投げます。
+- `resolve()` は公開されている番組表だけを読み、ログインしません（認証情報は使いません）。ログインしないとアカウントの範囲は分からないため、30 日はあくまで検索の上限です。`resolve()` が成功しても、そのアカウントで録音できるとは限りません。`record()` はログインして、アカウントの実際の範囲（7 日または 30 日）で確認します。
+- 番組は必ず Radiko の番組表で確認し、終了時刻と既定のメタデータを取得します。リクエストの `title`、`artist`、`image_url` を指定すると、ファイル名とタグにはその値を使います。
+- `previous_broadcasts = N`（1〜`radicc::kMaxPreviousBroadcasts`、つまり 30）を指定すると、同じ局・同じ番組表タイトルの N 回前の別放送回を探します。`station_id`／`ft` と `url` のどちらの指定でも使えます。タイトルが変わった回は自動では同一番組と判定できません。
+- ライブラリは環境変数や `.conf` を読みません。保存先と認証情報はリクエストで渡します。認証情報は stdin 経由で `curl` に渡すため、プロセス一覧には出ません。
+- ライブラリは FFmpeg のプロセス全体の設定を変更しません。FFmpeg 自身のメッセージは FFmpeg のロガー（既定では stderr）に出ます。抑えたい場合は、CLI と同じように利用側で `av_log_set_level(AV_LOG_ERROR)` を呼びます。
+- 進行状況は `log` コールバックに（呼び出したスレッドで同期的に）渡されます。未設定なら stderr に出力します。
+- 録音は保存先と同じディレクトリの一時ファイル `.radicc-*.m4a.part` に書き、完了後に正式な名前へ移動します。
+- ライブラリはシグナルを処理しません。SIGINT/SIGTERM で終了するホストは、ハンドラから `radicc::request_cancellation()`（async-signal-safe）を呼べます。実行中の処理は一時ファイルを削除し、ログアウトしてから `RadiccError("Interrupted.")` を投げます。すぐに終了する場合は `radicc::remove_pending_recordings()` を呼びます。取り消しは現在プロセス全体に効きます。リクエスト単位の取り消しは、将来のバージョンで追加するかもしれません。
+
+ライブラリには FFmpeg と実行時の `curl` が必要です。HTTP 処理とサーバーの配備は利用側のプロジェクトで行います。
+
+## Environment Variables
+
+CLI では、Radiko のログイン情報と既定の保存先をプロセスの環境変数で指定します。ログイン情報は任意です。ライブラリは環境変数を読みません。
+
 ```bash
-RADIKO_USER=you@example.com
-RADIKO_PASS=yourpassword
+export RADIKO_USER=you@example.com
+export RADIKO_PASS=yourpassword
+export RADICC_DIR="$HOME/Radiko/"
 ```
 
-例: 環境変数
-```
-export RADICC_DIR=$HOME/Radiko/
-```
+`RADICC_DIR` は `-o` がない場合の既定保存先です。Radicc は `env` や `.env` ファイルを読みません。設定ディレクトリは番組ごとの `.conf` にのみ使用します。
 
-`RADICC_DIR` は、より高い優先順位の保存先指定がない場合の既定保存先です。
+ログイン成功後、ログイン応答または会員ログイン確認応答の `timefreeplus` を確認します。権限ありと確認できれば 30 日、それ以外は 7 日として判定します。プランの手動設定は不要です。期間外と判定できる場合は専用のエラーを表示します。番組個別の対象外指定など、期間以外の理由で取得できない場合もあります。7 日／30 日の違いは [radiko ヘルプ](https://help.radiko.jp/--67aeb822b872f9ca816d8519) を参照してください。
 
-## Config(radicc.toml: 定期予約)
+## Programme Config
 
-最小構成は `title`（セクション名）と `station` です。
+`$XDG_CONFIG_HOME/radicc/`、`XDG_CONFIG_HOME` 未設定時は `~/.config/radicc/` に、番組ごとの `.conf` ファイルを置きます。`rec -t/-i` と `fetch -t/-i` はディレクトリ直下の `.conf` をすべて読みます。ファイル名は人間向けの目印で、検索には使いません。その他の拡張子は無視します。
 
-- グローバル `base_dir`: 全番組共通の保存先ルート
-- 各番組の `dir`: `base_dir` 配下のサブディレクトリ
-- 各番組の `filename`: ファイル名ベース
-- 各番組の `date_offset`: ファイル名の日付だけ補正
-- 各番組の `img` / `pfm`: 取得できなかったときのフォールバック
+[`config/program.conf.example`](config/program.conf.example) をそのディレクトリへ `.conf` の名前でコピーし、番組名と放送局を Radiko の番組表に合わせて変更してください。`.example` 自体は読み込まれません。リポジトリ内の `config/` はサンプルやローカルファイル用で、CLI が読むのは上記の XDG ディレクトリです。
 
-```toml
-base_dir = "$HOME/Radiko" # optional 未設定時は実行ディレクトリ直下
-
-[example]            # -t example で指定（セクション名=title相当）
-id = "my-program"    # -i my-program （id=title相当）
-title = "Program Title"
-station = "JORF"
-img = ""             # 画像URL(自動取得できなかった場合のみ使用)
-pfm = ""             # パーソナリティ(取得できなかった場合のみ使用)
-date_offset = 0      # ファイル名の日付のみ補正(1月1日の25時放送の場合そのままでは1月2日のファイル名になってしまうため1とすることで1日前の日付に補正)
-dir = ""             # base_dir 配下のサブディレクトリ。
-filename = ""        # 省略時は <title>-YYYYMMDD.m4a（必ず -YYYYMMDD.m4a が付与）
+```text
+# ~/.config/radicc/anything.conf
+name: Program Title
+station: JORF
+id: my-program
+dir: Program Title
+date_offset: 0
+# pfm: Presenter Name
+# img: https://example.com/cover.jpg
 ```
 
-- 検索: `title + station` で weekly XML から最も近い過去回（to <= now）を特定。
-- 取得: `id/title/pfm/ft/to/img`。保存時は `pfm/img` は取得 > TOML フォールバック、`dir/filename` はTOML優先、albumはtitle固定。
+必須項目は `name` と `station` です。任意項目は `id`、`dir`、`date_offset`、`pfm`、`img` です。`dir` は保存先のサブディレクトリ、`date_offset` は 0 以上の整数で自動生成するファイル名の日付のみを補正します。空でない `pfm` と `img` は番組表から取得した値より優先します。`-t "Program Title"` で名前、`-i my-program` で ID を指定します。複数の設定が一致した場合はエラーです。空行と行頭 `#` のコメントを使用できます。値は引用符なし、または対応する一重・二重引用符で囲めます。不明なキーや重複したキーはエラーです。
+
+検索では `name + station` を使い、週次番組表から終了済みの直近回を特定します。URL モードでは番組設定ファイルを読みません。
+
+`rec` または `fetch` で `-t`／`-i` と `-Nd`（1～30 日前）または `-Nw`（1～4 週間前）を組み合わせると、直近の終了済み放送を基準に過去の回を選べます。今日ではなく直近回から数えます。日単位では対象の暦日に放送された同名番組、週単位では予定時刻の前後 1 日にある同名番組のうち時刻が最も近い回を選びます。該当回が見つからない場合と取得可能期間外は区別してエラーにします。相対指定は `--url` や他の相対指定と併用できません。`date_offset` とは独立しており、録音対象を変更します。
+
+`--url` では `-N`（`-1`〜`-30`）を付けると、同じ局・同じ番組表タイトルの N 回前の別放送回を探します。まず局の週次番組表を1回取得し、件数が足りない場合のみ取得可能期間内の古い日別番組表を調べます。指定できるのは 30 回前までです。番組表のリクエスト数を決めるのは N ではなく期間で、週次番組表の後は、期間内（最大 30 日分）の日別番組表を 1 日 1 回ずつ読みます。不定期の放送や臨時の放送も数えるため、日付を飛ばしません。取得できなかった日別番組表は、回数に影響しないと判断できる場合を除いてエラーにし、黙って飛ばすことはしません。録音時は、契約プランの 7 日または 30 日の範囲に収まらない回は録音できません。N 件見つからなかった場合は、検索した期間内に何件見つかったかを表示します。番組表のイベントIDは分割された同一回を区別するために使い、番組固定IDとしては扱いません。`-N` は `-Nd`／`-Nw` と併用できません。
+
+## Output Path Priority
+
+保存先ディレクトリは `-o`、`RADICC_DIR`、実行ディレクトリ `./` の順です。番組設定に `dir` があれば、その下に保存します。ファイル名は通常 `<番組名>-YYYYMMDD.m4a` です。`-f` はファイル名を指定し、`.m4a` を省略すると自動で付けます。`-f` にパスは指定できず、指定した場合は `date_offset` によるファイル名の日付補正は適用されません。
+
+## Recording and Cancellation
+
+`rec` はログインや番組表の取得前に保存先のルートへ書き込めるか確認します。番組を特定した後、保存先のサブディレクトリも確認します。録音は保存先の隣に一時ファイルとして書き込み、完了時だけ正式名へ移動します。`fetch` は保存先を解決しますが、ディレクトリやファイルは作成しません。
+
+Radiko は放送の終了から約 2 分後にタイムフリーで配信を始めます。それまでは、要求した時刻ではなくライブ配信のプレイリストを返します。Radicc は録音の前にこれを検出し（要求より長い音声が届くストリームも途中で止めます）、ライブの音声を録音せずにエラーにします。終了直後のこのエラーにはその旨が表示されるので、数分後に再度試してください。
+
+CLI では最初の Ctrl-C で取り消しを要求し、通信や録音を止めて、一時ファイルの削除とログアウトを終えてから終了コード 130 で終了します。2 回目の Ctrl-C は即座に終了します。ライブラリ利用側は `<radicc/cancellation.h>` からプロセス全体の取り消しを要求できます。再び処理を始める前には `reset_cancellation()` を呼びます。
 
 ## Usage
-
-## Docker CLI
-
-ホストに FFmpeg ライブラリを入れられない環境では、CLI 用イメージを使えます。既存の `docker/Dockerfile` は `radicc-server` 用のまま維持し、CLI は `docker/Dockerfile.cli` を使います。
-
-GHCR のイメージを使う場合:
-
-```bash
-mkdir -p recordings
-docker compose -f docker/docker-compose.cli.yml run --rm \
-  radicc-cli rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000'
-```
-
-認証情報は環境変数から渡せます。
-
-```bash
-RADIKO_USER=you@example.com RADIKO_PASS=yourpassword \
-docker compose -f docker/docker-compose.cli.yml run --rm radicc-cli rec -t example
-```
-
-ローカルでビルドする場合:
-
-```bash
-docker build -f docker/Dockerfile.cli -t radicc-cli .
-mkdir -p recordings
-docker run --rm \
-  --user "$(id -u):$(id -g)" \
-  -e RADICC_DIR=/recordings \
-  -v "$PWD/recordings:/recordings" \
-  radicc-cli rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000'
-```
-
-設定ファイルを使う場合は、`config/radicc.toml` や `config/.env` をコンテナ内の `/home/app/.config/radicc` にマウントします。`docker/docker-compose.cli.yml` では既定で `config/` と `recordings/` をマウントします。
-
-```bash
-docker run --rm \
-  --user "$(id -u):$(id -g)" \
-  -e HOME=/home/app \
-  -e XDG_CONFIG_HOME=/home/app/.config \
-  -e RADICC_DIR=/recordings \
-  -v "$PWD/config:/home/app/.config/radicc:ro" \
-  -v "$PWD/recordings:/recordings" \
-  radicc-cli rec -t example
-```
 
 ### `rec`
 
 通常
 
 ```bash
-./radicc rec -t example # tomlに設定したもの
+./radicc rec -i my-program # .conf に設定したもの
+./radicc rec -i my-program -1d # 直近回の1日前
+./radicc rec -i my-program -1w # 直近回の1週間前
 ./radicc rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000' # URLから直接
+./radicc rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000' -1 # URLの前回分
+./radicc rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000' -2 # URLの2回前
 ./radicc rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000' --date-offset 1 # URLから直接取得と日付補正
 ```
 
 ### `fetch`
 
-録音せず、番組情報だけ解決します。
+録音せず、番組情報だけ解決します。公開されている番組表だけを読むため、Radiko にはログインしません。30 日は検索の上限で、そのアカウントでまだ録音できるか（7 日または 30 日）は `rec` で確認されます。JSON 出力の `recording_availability_checked` は `fetch` では `false`、成功した `rec` では `true` です。
 
 ```bash
-./radicc fetch -t example
+./radicc fetch -i my-program
+./radicc fetch -i my-program -2d
+./radicc fetch -t 'Program Title' -2w
 ./radicc fetch --url 'https://radiko.jp/#!/ts/FMO/20250920140000'
+./radicc fetch --url 'https://radiko.jp/#!/ts/FMO/20250920140000' -1
 ./radicc fetch --url 'https://radiko.jp/#!/ts/FMO/20250920140000' --json
 ```
 
@@ -150,10 +163,12 @@ docker run --rm \
 ```bash
 ./radicc list --station-id JORF
 ./radicc list --station-id JORF --date 20260327
+./radicc list --station-id JORF --date 20260327 -1w
 ./radicc list --station-id JORF --date 20260327 --json
 ```
 
-- `--date` 省略時は実行時の JST 当日
+- `--date` 省略時は実行時の JST 当日、前日、翌日の順に試します
+- `-Nd`／`-Nw` を指定した場合は、`--date` の指定日、未指定なら JST の当日を基準に過去の日付を表示します
 - 通常出力は整形リスト
 - `--json` は `fzf` などに渡しやすい配列 JSON
 - 各要素には `https://radiko.jp/#!/ts/{station_id}/{ft}` 形式のURLを作成しています
@@ -162,57 +177,22 @@ docker run --rm \
 
 ### `rec` / `fetch`
 
-- `-t, --target <section>`: TOMLセクション名で指定(優先)
-- `-i, --id <id>`: TOMLの `id` で指定(フォールバック)
-- `-u, --url <url>`: URLモード(TOML非参照)
-- `-o, --output <name-or-path>`: ベース名、ディレクトリ、または明示ファイルパス
-- `-d, --duration <min>`: 録音尺の上書き(必要に応じて)
+- `-t, --target <name>`: `.conf` の `name` で指定
+- `-i, --id <id>`: `.conf` の `id` で指定
+- `-u, --url <url>`: URLモード（番組設定ファイル非参照）
+- `-N`: `--url` の同名番組の N 回前の放送回を指定
+- `-t`、`-i`、`--url` のいずれか 1 つだけを指定します
+- `-o, --output <dir>`: 保存先ディレクトリ
+- `-f, --filename <name>`: 出力ファイル名
 - `--date-offset <days>`: ファイル名の日付を過去側へ補正
+- `-Nd`（1～30 日前）、`-Nw`（1～4 週間前）: 直近の終了済み放送から過去の回を指定
 - `--json`: 解決結果を JSON 出力
 
 ### `list`
 
 - `--station-id <id>`: 局ID
-- `--date <YYYYMMDD>`: 対象日付
+- `--date <YYYYMMDD>`: 基準日
+- `-Nd`（1～30 日前）、`-Nw`（1～4 週間前）: 基準日、未指定なら JST の当日から過去の日付を指定
 - `--json`: JSON 配列で出力
 
-## Server
-
-`radicc-server` は個人利用向けの簡易 HTTP サーバーです。
-
-起動例:
-```bash
-./radicc-server --port 8080
-```
-
-health check:
-```bash
-curl http://127.0.0.1:8080/health
-```
-
-録音リクエスト:
-```bash
-curl -X POST \
-  -H 'Content-Type: application/json' \
-  -d '{"url":"https://radiko.jp/#!/ts/STATION/YYYYMMDDHHMMSS","date_offset":1}' \
-  http://127.0.0.1:8080/record
-```
-
-レスポンス例:
-```json
-{
-  "status": "done",
-  "job_id": "d18b6740d8fb41d2",
-  "download_url": "/download/d18b6740d8fb41d2",
-  "filepath": "/path/to/file.m4a",
-  "output_file": "file.m4a",
-  "title": "Program Title",
-  "start_time": "20260329000000",
-  "end_time": "20260329003000"
-}
-```
-
-ダウンロード例:
-```bash
-curl -OJ http://127.0.0.1:8080/download/d18b6740d8fb41d2
-```
+共通オプション: `-h, --help` と `-v, --version`。

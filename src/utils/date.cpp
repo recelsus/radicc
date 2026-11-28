@@ -1,13 +1,13 @@
 #include "utils/date.h"
-#include <cstdint>
+
+#include <ctime>
 #include <iomanip>
 #include <sstream>
-#include <sstream>
-#include <stdexcept>
 
 namespace radicc {
-
 namespace {
+
+constexpr std::int64_t kJstOffset = 9 * 3600;
 
 bool is_leap_year(int year) {
   return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
@@ -19,89 +19,56 @@ int days_in_month(int year, int month) {
   return kDays[month - 1];
 }
 
-bool is_valid_date8_strict(const std::string& value) {
-  if (value.size() != 8) return false;
+bool all_digits(const std::string& value) {
   for (char ch : value) {
     if (ch < '0' || ch > '9') return false;
   }
-
-  const int year = std::stoi(value.substr(0, 4));
-  const int month = std::stoi(value.substr(4, 2));
-  const int day = std::stoi(value.substr(6, 2));
-
-  if (year < 1970) return false;
-  if (month < 1 || month > 12) return false;
-  if (day < 1 || day > days_in_month(year, month)) return false;
   return true;
+}
+
+int field(const std::string& value, std::size_t pos, std::size_t len) {
+  return std::stoi(value.substr(pos, len));
+}
+
+bool is_valid_ymd(const std::string& value) {
+  const int year = field(value, 0, 4);
+  const int month = field(value, 4, 2);
+  const int day = field(value, 6, 2);
+  return year >= 1970 && month >= 1 && month <= 12 && day >= 1 && day <= days_in_month(year, month);
 }
 
 }  // namespace
 
-std::string generate_14digit_datetime(const std::array<std::string, 3>& datetime, int duration) {
-  std::string yyyy = datetime[0];
-  std::string MMdd = datetime[1];
-  std::string HHmmss = datetime[2];
-  std::tm t = {};
-  std::istringstream ss(yyyy + MMdd + HHmmss.substr(0, 4));
-  ss >> std::get_time(&t, "%Y%m%d%H%M");
-  if (ss.fail()) throw std::invalid_argument("Invalid datetime format.");
-  t.tm_min += duration;
-  std::mktime(&t);
-  std::ostringstream os;
-  os << std::setw(4) << std::setfill('0') << t.tm_year + 1900
-     << std::setw(2) << std::setfill('0') << t.tm_mon + 1
-     << std::setw(2) << std::setfill('0') << t.tm_mday
-     << std::setw(2) << std::setfill('0') << t.tm_hour
-     << std::setw(2) << std::setfill('0') << t.tm_min;
-  std::string result = os.str();
-  return (result.size() == 12) ? result + "00" : result;
+bool is_valid_date8(const std::string& value) {
+  return value.size() == 8 && all_digits(value) && is_valid_ymd(value);
 }
 
 bool is_valid_datetime14(const std::string& value) {
-  if (value.size() != 14) return false;
-  for (char ch : value) {
-    if (ch < '0' || ch > '9') return false;
-  }
-
-  const int year = std::stoi(value.substr(0, 4));
-  const int month = std::stoi(value.substr(4, 2));
-  const int day = std::stoi(value.substr(6, 2));
-  const int hour = std::stoi(value.substr(8, 2));
-  const int minute = std::stoi(value.substr(10, 2));
-  const int second = std::stoi(value.substr(12, 2));
-
-  if (year < 1970) return false;
-  if (month < 1 || month > 12) return false;
-  if (day < 1 || day > days_in_month(year, month)) return false;
-  if (hour < 0 || hour > 23) return false;
-  if (minute < 0 || minute > 59) return false;
-  if (second < 0 || second > 59) return false;
-  return true;
+  if (value.size() != 14 || !all_digits(value) || !is_valid_ymd(value)) return false;
+  return field(value, 8, 2) <= 23 && field(value, 10, 2) <= 59 && field(value, 12, 2) <= 59;
 }
 
 std::int64_t to_unixtime_jst(const std::string& datetime14) {
   if (!is_valid_datetime14(datetime14)) return -1;
 
-  int year = std::stoi(datetime14.substr(0, 4));
-  int month = std::stoi(datetime14.substr(4, 2));
-  const int day = std::stoi(datetime14.substr(6, 2));
-  const int hour = std::stoi(datetime14.substr(8, 2));
-  const int minute = std::stoi(datetime14.substr(10, 2));
-  const int second = std::stoi(datetime14.substr(12, 2));
+  int year = field(datetime14, 0, 4);
+  int month = field(datetime14, 4, 2);
+  const int day = field(datetime14, 6, 2);
+  const int hour = field(datetime14, 8, 2);
+  const int minute = field(datetime14, 10, 2);
+  const int second = field(datetime14, 12, 2);
 
   if (month < 3) {
     month += 12;
     --year;
   }
 
-  constexpr std::int64_t kJstOffset = 32400;
   const std::int64_t days = (365LL * year) + (year / 4) - (year / 100) + (year / 400)
       + ((306LL * (month + 1)) / 10) - 428 + day - 719163;
   return days * 86400 + (hour * 3600) + (minute * 60) + second - kJstOffset;
 }
 
 std::string from_unixtime_jst(std::int64_t unixtime) {
-  constexpr std::int64_t kJstOffset = 32400;
   std::int64_t tm = unixtime + kJstOffset;
   if (tm < 0) return {};
 
@@ -113,46 +80,47 @@ std::string from_unixtime_jst(std::int64_t unixtime) {
   std::int64_t left_days = tm / 24 + 1;
 
   int year = 1970;
-  while (left_days > 0) {
-    const int year_days = is_leap_year(year) ? 366 : 365;
-    if (left_days > year_days) {
-      left_days -= year_days;
-      ++year;
-      continue;
-    }
-    break;
+  while (left_days > (is_leap_year(year) ? 366 : 365)) {
+    left_days -= is_leap_year(year) ? 366 : 365;
+    ++year;
   }
-
   int month = 1;
-  while (month <= 12) {
-    const int dim = days_in_month(year, month);
-    if (left_days > dim) {
-      left_days -= dim;
-      ++month;
-      continue;
-    }
-    break;
+  while (month <= 12 && left_days > days_in_month(year, month)) {
+    left_days -= days_in_month(year, month);
+    ++month;
   }
 
-  const int day = static_cast<int>(left_days);
   std::ostringstream os;
-  os << std::setw(4) << std::setfill('0') << year
-     << std::setw(2) << std::setfill('0') << month
-     << std::setw(2) << std::setfill('0') << day
-     << std::setw(2) << std::setfill('0') << hour
-     << std::setw(2) << std::setfill('0') << minute
-     << std::setw(2) << std::setfill('0') << second;
+  os << std::setfill('0')
+     << std::setw(4) << year
+     << std::setw(2) << month
+     << std::setw(2) << left_days
+     << std::setw(2) << hour
+     << std::setw(2) << minute
+     << std::setw(2) << second;
   return os.str();
 }
 
 std::string shift_date8(const std::string& yyyymmdd, int days) {
-  if (!is_valid_date8_strict(yyyymmdd)) return {};
-
-  std::string datetime14 = yyyymmdd + "000000";
-  const std::int64_t unixtime = to_unixtime_jst(datetime14);
-  if (unixtime < 0) return {};
+  if (!is_valid_date8(yyyymmdd)) return {};
+  const std::int64_t unixtime = to_unixtime_jst(yyyymmdd + "000000");
   const std::string shifted = from_unixtime_jst(unixtime + static_cast<std::int64_t>(days) * 86400);
-  return shifted.size() >= 8 ? shifted.substr(0, 8) : std::string();
+  return shifted.size() == 14 ? shifted.substr(0, 8) : std::string();
+}
+
+int minutes_between(const std::string& from14, const std::string& to14) {
+  const std::int64_t from = to_unixtime_jst(from14);
+  const std::int64_t to = to_unixtime_jst(to14);
+  if (from < 0 || to <= from) return 0;
+  return static_cast<int>((to - from) / 60);
+}
+
+std::string current_yyyymmdd_jst() {
+  return from_unixtime_jst(static_cast<std::int64_t>(std::time(nullptr))).substr(0, 8);
+}
+
+std::string time_hhmm(const std::string& datetime14) {
+  return datetime14.size() >= 12 ? datetime14.substr(8, 2) + ":" + datetime14.substr(10, 2) : std::string();
 }
 
 } // namespace radicc
