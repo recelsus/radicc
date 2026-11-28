@@ -237,6 +237,40 @@ void test_output_directory_writable_check() {
   std::filesystem::remove_all(root);
 }
 
+// The playlists Radiko returned while probing a finished and a not-yet-available range.
+void test_timefree_playlist_check() {
+  const std::string finished =
+      "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:31317723\n"
+      "#EXT-X-PROGRAM-DATE-TIME:2026-11-29T04:00:00.034+09:00\n#EXTINF:5.035,\n"
+      "https://example.com/segments/20261129_040000.aac\n#EXT-X-ENDLIST\n";
+  const std::string live =
+      "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:31318524\n"
+      "#EXT-X-PROGRAM-DATE-TIME:2026-11-29T04:57:40.301+09:00\n#EXTINF:5.035,\n"
+      "https://example.com/segments/20261129_045740.aac\n";
+  std::string reason;
+  require(radicc::is_timefree_media_playlist(finished));
+  require(radicc::is_timefree_media_playlist(live));
+  require(!radicc::is_timefree_media_playlist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=64000\n"
+      "https://example.com/media.m3u8\n"));
+  require(radicc::is_complete_timefree_playlist(finished, "20261129040000", reason));
+  require(!radicc::is_complete_timefree_playlist(live, "20261129060000", reason)
+      && reason.find("live playlist") != std::string::npos);
+  // Finished, but for another time than requested.
+  require(!radicc::is_complete_timefree_playlist(finished, "20261129060000", reason)
+      && reason.find("instead of 20261129060000") != std::string::npos);
+  require(radicc::is_complete_timefree_playlist(finished, "20261129040010", reason));  // within tolerance
+  require(!radicc::is_complete_timefree_playlist("<html></html>", "20261129040000", reason));
+  require(!radicc::is_complete_timefree_playlist(
+      "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\nhttps://example.com/a.aac\n#EXT-X-ENDLIST\n",
+      "20261129040000", reason));
+  require(reason.find("no programme date-time") != std::string::npos);
+  require(!radicc::is_complete_timefree_playlist(
+      "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-PROGRAM-DATE-TIME:2026-11-29T04:00:00Z\n"
+      "#EXTINF:5,\nhttps://example.com/a.aac\n#EXT-X-ENDLIST\n",
+      "20261129040000", reason));
+  require(reason.find("invalid programme date-time") != std::string::npos);
+}
+
 void test_failed_recording_preserves_output() {
   const auto output_dir = std::filesystem::temp_directory_path()
       / ("radicc-record-test-" + std::to_string(std::random_device{}()));
@@ -246,7 +280,10 @@ void test_failed_recording_preserves_output() {
 
   radicc::RadikoStreamPlan plan;
   radicc::RadikoStreamSource source;
-  source.chunks.push_back({(output_dir / "missing.aac").string(), 1});
+  radicc::RadikoStreamChunk missing;
+  missing.url = (output_dir / "missing.aac").string();
+  missing.duration_seconds = 1;
+  source.chunks.push_back(missing);
   plan.sources.push_back(std::move(source));
   std::string message;
   bool stream_access_error = false;
@@ -801,6 +838,7 @@ int main() {
   test_separate_output_dir_and_filename();
   test_output_directory_writable_check();
   test_failed_recording_preserves_output();
+  test_timefree_playlist_check();
   test_program_configs();
   test_week_offset_selection();
   test_day_offset_selection();

@@ -127,6 +127,8 @@ The configured `dir`, when present, is appended as a subdirectory. The default f
 
 Before `rec` logs in or fetches a schedule, it checks whether the output root can be written. After resolving the programme, it also checks the destination subdirectory. A recording is written to a temporary file beside the destination and moved into place only after completion. `fetch` resolves the destination without creating directories or files.
 
+Radiko publishes a broadcast to timefree about two minutes after it ends. Until then it answers with a live playlist instead of the requested time; Radicc detects this before recording (and stops a stream that returns more audio than requested), so it fails instead of recording live audio. Such a failure soon after the end says so; try again a few minutes later.
+
 In the CLI, the first Ctrl-C requests cancellation. Radicc stops the current network or recording operation, removes the temporary file and logs out before exiting with status 130. A second Ctrl-C terminates immediately. Library callers can request process-wide cancellation through `<radicc/cancellation.h>` and call `reset_cancellation()` before starting new work.
 
 ## Subcommands

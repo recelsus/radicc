@@ -5,6 +5,7 @@
 #include "utils/log.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <random>
 #include <regex>
@@ -64,7 +65,98 @@ std::string url_origin(const std::string& url) {
   return path_start == std::string::npos ? url : url.substr(0, path_start);
 }
 
+// The served audio may start a little after the requested second.
+constexpr std::int64_t kPlaylistStartToleranceSeconds = 30;
+
+// "2026-11-29T04:00:00.034+09:00" -> "20261129040000"; empty unless it is in JST.
+std::string program_date_time_jst(const std::string& value) {
+  if (value.size() < 19 || value.find("+09:00") == std::string::npos) return {};
+  std::string digits;
+  for (std::size_t i = 0; i < 19; ++i) {
+    if (value[i] >= '0' && value[i] <= '9') digits.push_back(value[i]);
+  }
+  return digits.size() == 14 ? digits : std::string();
+}
+
+std::optional<std::string> fetch_playlist(const std::string& url, const std::string& request_headers) {
+  std::string config;
+  std::istringstream headers(request_headers);
+  for (std::string line; std::getline(headers, line);) {
+    line = trim_crlf(line);
+    if (!line.empty()) config += curl_config_option("header", line);
+  }
+  config += curl_config_option("url", url);
+  return curl_text({"curl", "--silent", "--fail", "--location", "--connect-timeout", "15",
+      "--max-time", "30", "--config", "-"}, config);
+}
+
 }  // namespace
+
+bool is_timefree_media_playlist(const std::string& playlist) {
+  return playlist.find("#EXT-X-TARGETDURATION:") != std::string::npos;
+}
+
+bool is_complete_timefree_playlist(
+    const std::string& media_playlist,
+    const std::string& expected_start,
+    std::string& reason) {
+  if (media_playlist.find("#EXTM3U") == std::string::npos) {
+    reason = "the timefree playlist is not an HLS playlist";
+    return false;
+  }
+  if (media_playlist.find("#EXT-X-ENDLIST") == std::string::npos) {
+    reason = "Radiko returned a live playlist instead of the requested time "
+        "(the broadcast is not available in timefree yet)";
+    return false;
+  }
+  const std::string tag = "#EXT-X-PROGRAM-DATE-TIME:";
+  const std::size_t position = media_playlist.find(tag);
+  if (position == std::string::npos) {
+    reason = "the timefree playlist has no programme date-time to verify the requested audio";
+    return false;
+  }
+  const std::size_t end = media_playlist.find_first_of("\r\n", position);
+  const std::string served = program_date_time_jst(
+      media_playlist.substr(position + tag.size(), end == std::string::npos ? std::string::npos : end - position - tag.size()));
+  const std::int64_t served_time = to_unixtime_jst(served);
+  const std::int64_t expected_time = to_unixtime_jst(expected_start);
+  if (served_time < 0 || expected_time < 0) {
+    reason = "the timefree playlist has an invalid programme date-time";
+    return false;
+  }
+  if (std::llabs(served_time - expected_time) > kPlaylistStartToleranceSeconds) {
+    reason = "Radiko served audio from " + served + " instead of " + expected_start;
+    return false;
+  }
+  return true;
+}
+
+std::optional<std::string> check_timefree_chunk(const RadikoStreamPlan& plan, const RadikoStreamChunk& chunk) {
+  const auto master = fetch_playlist(chunk.url, plan.request_headers);
+  if (!master) return "could not fetch the timefree playlist";
+  // Some playlist URLs return media directly. Its absolute segment URLs are not
+  // variant playlist URLs and must not be fetched as playlists.
+  if (is_timefree_media_playlist(*master)) {
+    std::string reason;
+    if (!is_complete_timefree_playlist(*master, chunk.seek, reason)) return reason;
+    return std::nullopt;
+  }
+  std::string media_url;
+  std::istringstream lines(*master);
+  for (std::string line; std::getline(lines, line);) {
+    line = trim_crlf(line);
+    if (line.rfind("http", 0) == 0) {
+      media_url = line;
+      break;
+    }
+  }
+  if (media_url.empty()) return "the timefree master playlist has no media URL";
+  const auto media = fetch_playlist(media_url, plan.request_headers);
+  if (!media) return "could not fetch the timefree media playlist";
+  std::string reason;
+  if (!is_complete_timefree_playlist(*media, chunk.seek, reason)) return reason;
+  return std::nullopt;
+}
 
 std::optional<RadikoStreamPlan> build_timefree_stream_plan(
     const std::string& station_id,
@@ -114,7 +206,7 @@ std::optional<RadikoStreamPlan> build_timefree_stream_plan(
           << "&l=" << chunk_length
           << "&lsid=" << lsid
           << "&type=c";
-      source.chunks.push_back({url.str(), chunk_length});
+      source.chunks.push_back({url.str(), seek, chunk_length});
       seek_timestamp += chunk_length;
       remaining_seconds -= chunk_length;
     }

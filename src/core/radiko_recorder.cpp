@@ -191,6 +191,10 @@ class TemporaryOutput {
   PendingSlot* slot_ = nullptr;
 };
 
+// Audio beyond a chunk's requested length that is tolerated before the stream is
+// treated as live (segments are about 5 s; the last chunk is rounded up to 5 s).
+constexpr int64_t kChunkOverrunSeconds = 30;
+
 // Last libav failure on this thread, reported when every source fails.
 thread_local std::string g_last_libav_error;
 enum class SourceFailureKind { other, stream_access };
@@ -241,9 +245,22 @@ class AudioRemuxer {
   AudioRemuxer(std::string output_path, const RecordingMetadata& metadata)
       : output_path_(std::move(output_path)), metadata_(metadata) {}
 
-  bool write_chunk(AVFormatContext* input, int audio_index, std::size_t chunk_index) {
+  // `expected_seconds` is the chunk's requested length. Reading stops with a stream
+  // access failure if far more audio arrives: Radiko is then serving a live stream,
+  // which would otherwise be recorded instead of the broadcast, or never end.
+  bool write_chunk(AVFormatContext* input, int audio_index, std::size_t chunk_index, int expected_seconds) {
     const AVStream* in_audio = input->streams[audio_index];
     if (!output_ && !open(in_audio)) return false;
+    const int64_t chunk_start_ts = next_audio_ts_;
+    const int64_t chunk_limit_ts = chunk_start_ts + av_rescale_q(
+        static_cast<int64_t>(expected_seconds) + kChunkOverrunSeconds, AVRational{1, 1}, out_audio_->time_base);
+    const auto overran = [&] {
+      return next_audio_ts_ > chunk_limit_ts
+          ? log_failure("chunk " + std::to_string(chunk_index) + " returned more than "
+              + std::to_string(expected_seconds) + "s of audio; Radiko may be serving a live stream "
+              "instead of the broadcast", SourceFailureKind::stream_access)
+          : true;
+    };
 
     PacketPtr packet(av_packet_alloc());
     PacketPtr filtered(bsf_ ? av_packet_alloc() : nullptr);
@@ -261,6 +278,7 @@ class AudioRemuxer {
         const int write_rc = write_packet(packet.get(), in_audio);
         av_packet_unref(packet.get());
         if (write_rc < 0) return log_failure("packet write failed on chunk " + std::to_string(chunk_index));
+        if (!overran()) return false;
         continue;
       }
       if (av_bsf_send_packet(bsf_.get(), packet.get()) == 0) {
@@ -273,6 +291,7 @@ class AudioRemuxer {
         }
       }
       av_packet_unref(packet.get());
+      if (!overran()) return false;
     }
     if (rc != AVERROR_EOF) {
       return log_failure("av_read_frame failed on chunk " + std::to_string(chunk_index), rc,
@@ -437,6 +456,15 @@ bool record_source(
     const std::string& output_path,
     const RecordingMetadata& metadata) {
   if (source.chunks.empty()) return log_failure("stream source is empty");
+  // The last chunk is the one closest to now; if Radiko serves it as requested, the
+  // earlier ones are available too. One or two small requests per source. Only Radiko's HTTP
+  // playlists are checked (other inputs, such as local files in tests, have no live mode).
+  const RadikoStreamChunk& last_chunk = source.chunks.back();
+  if (last_chunk.url.rfind("http", 0) == 0) {
+    if (const auto problem = check_timefree_chunk(stream_plan, last_chunk)) {
+      return log_failure(*problem, SourceFailureKind::stream_access);
+    }
+  }
 
   AudioRemuxer remuxer(output_path, metadata);
   for (std::size_t chunk_index = 0; chunk_index < source.chunks.size(); ++chunk_index) {
@@ -456,8 +484,10 @@ bool record_source(
     }
 
     const int audio_index = find_stream_index(input.get(), AVMEDIA_TYPE_AUDIO);
-    if (audio_index < 0) return log_failure("audio stream not found" + chunk);
-    if (!remuxer.write_chunk(input.get(), audio_index, chunk_index)) return false;
+    if (audio_index < 0) return log_failure("audio stream not found" + chunk, SourceFailureKind::stream_access);
+    if (!remuxer.write_chunk(input.get(), audio_index, chunk_index, source.chunks[chunk_index].duration_seconds)) {
+      return false;
+    }
   }
   return remuxer.finish();
 }
