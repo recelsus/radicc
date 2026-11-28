@@ -1,7 +1,9 @@
-#include "app/output_path.h"
-#include "app/record_resolver.h"
-#include "core/program_config.h"
+#include "core/output_path.h"
+#include "cli/record_resolver.h"
+#include "cli/program_config.h"
+#include "core/cancellation.h"
 #include "core/radiko_auth.h"
+#include "core/radiko_http.h"
 #include "core/radiko_programs.h"
 #include "core/radiko_recorder.h"
 #include "core/url_parser.h"
@@ -9,16 +11,21 @@
 #include "utils/error.h"
 #include "utils/text.h"
 
-#ifdef RADICC_TEST_CLI
 #include "cli/arguments.h"
-#endif
+
+#include <radicc/error.h>
+#include <radicc/log.h>
+#include <radicc/record.h>
 
 #include <filesystem>
+#include <chrono>
 #include <fstream>
 #include <functional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <unistd.h>
@@ -52,6 +59,67 @@ void test_date_arithmetic() {
   require(radicc::time_hhmm("20260101053000") == "05:30");
 }
 
+void test_extract_http_status() {
+  std::string ok = "<xml/>\nRADICC_HTTP_STATUS:200\n";
+  require(radicc::extract_http_status(ok) == 200 && ok == "<xml/>");
+
+  std::string not_found = "\nRADICC_HTTP_STATUS:404\n";
+  require(radicc::extract_http_status(not_found) == 404 && not_found.empty());
+
+  std::string no_response = "\nRADICC_HTTP_STATUS:000\n";
+  require(radicc::extract_http_status(no_response) == 0 && no_response.empty());
+
+  std::string without_newline = "body\nRADICC_HTTP_STATUS:301";
+  require(radicc::extract_http_status(without_newline) == 301 && without_newline == "body");
+
+  // A malformed marker still leaves only the body.
+  std::string malformed = "body\nRADICC_HTTP_STATUS:2x0\n";
+  require(radicc::extract_http_status(malformed) == 0 && malformed == "body");
+  std::string trailing = "body\nRADICC_HTTP_STATUS:200\nextra";
+  require(radicc::extract_http_status(trailing) == 0 && trailing == "body");
+
+  std::string missing = "body without marker";
+  require(radicc::extract_http_status(missing) == 0 && missing == "body without marker");
+
+  // Only the last marker is ours.
+  std::string repeated = "a\nRADICC_HTTP_STATUS:500\nb\nRADICC_HTTP_STATUS:200\n";
+  require(radicc::extract_http_status(repeated) == 200 && repeated == "a\nRADICC_HTTP_STATUS:500\nb");
+}
+
+void test_curl_config_option() {
+  require(radicc::curl_config_option("cookie", "radiko_session=abc") == "cookie = \"radiko_session=abc\"\n");
+  require(radicc::curl_config_option("data-urlencode", "pass=a\"b\\c d&e")
+      == "data-urlencode = \"pass=a\\\"b\\\\c d&e\"\n");
+  require(radicc::curl_config_option("url", "x\ny\tz\r") == "url = \"x\\ny\\tz\\r\"\n");
+}
+
+void test_cancellation() {
+  std::string output;
+  // A running command is terminated and the caller sees RadiccError("Interrupted.").
+  std::thread canceller([] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    radicc::request_cancellation();
+  });
+  const auto started = std::chrono::steady_clock::now();
+  std::string message;
+  try {
+    radicc::run_command_capture({"sleep", "5"}, output);
+  } catch (const radicc::RadiccError& error) {
+    message = error.what();
+  }
+  canceller.join();
+  require(message == "Interrupted.");
+  require(std::chrono::steady_clock::now() - started < std::chrono::seconds(3));
+
+  // New cancellable commands are refused; clean-up commands still run.
+  require(throws_radicc_error([&] { radicc::run_command_capture({"true"}, output); }));
+  require(radicc::run_command_capture({"true"}, output, std::string(), false) == 0);
+
+  radicc::reset_cancellation();
+  require(!radicc::cancellation_requested());
+  require(radicc::run_command_capture({"true"}, output) == 0);
+}
+
 void test_timefree_url() {
   const auto parsed = radicc::parse_radiko_url("https://radiko.jp/#!/ts/FMO/20250920140000");
   require(parsed && parsed->station_id == "FMO" && parsed->ft == "20250920140000");
@@ -71,7 +139,6 @@ void test_output_path_sanitizes_generated_names() {
   const auto paths = radicc::resolve_output_paths(
       "/recordings/",
       "",
-      "",
       "A/B:C*?\"<>|.",
       "Dir/Name:",
       ft,
@@ -87,7 +154,6 @@ void test_output_path_keeps_apostrophe() {
   const auto paths = radicc::resolve_output_paths(
       "/recordings/",
       "",
-      "",
       "モーニング娘。'26井上春華のはるさんち",
       "井上春華のはるさんち",
       ft,
@@ -101,7 +167,6 @@ void test_output_path_date_offset() {
   const auto paths = radicc::resolve_output_paths(
       "/recordings/",
       "",
-      "",
       "宮本佳林の雑談ラジオ",
       "",
       ft,
@@ -110,7 +175,7 @@ void test_output_path_date_offset() {
   require(paths.filename == "宮本佳林の雑談ラジオ-20260710.m4a");
 
   const auto month_boundary = radicc::resolve_output_paths(
-      "/recordings/", "", "", "Programme", "", "20260301003000", 1);
+      "/recordings/", "", "Programme", "", "20260301003000", 1);
   require(month_boundary.filename == "Programme-20260228.m4a");
   require(month_boundary.directory_path == "/recordings/");
 }
@@ -118,19 +183,19 @@ void test_output_path_date_offset() {
 void test_separate_output_dir_and_filename() {
   const std::string ft = "20260711003000";
   const auto paths = radicc::resolve_output_paths(
-      "/recordings/", "archive", "guest.m4a", "Programme", "Weekly", ft, 1);
+      "archive", "guest.m4a", "Programme", "Weekly", ft, 1);
   require(paths.output_path == "archive/Weekly/guest.m4a");
   require(paths.filename == "guest.m4a");
 
   const auto added_extension = radicc::resolve_output_paths(
-      "/recordings/", "", "guest", "Programme", "", ft, 1);
+      "/recordings/", "guest", "Programme", "", ft, 1);
   require(added_extension.output_path == "/recordings/guest.m4a");
 
   require(throws_radicc_error([&] {
-    radicc::resolve_output_paths("./", "", "archive/guest.m4a", "Programme", "", ft, 0);
+    radicc::resolve_output_paths("./", "archive/guest.m4a", "Programme", "", ft, 0);
   }));
   require(throws_radicc_error([&] {
-    radicc::resolve_output_paths("./", "", "guest.mp3", "Programme", "", ft, 0);
+    radicc::resolve_output_paths("./", "guest.mp3", "Programme", "", ft, 0);
   }));
 }
 
@@ -291,24 +356,72 @@ void test_timefree_range() {
   require(!radicc::is_week_offset_outside_timefree_range("20261122003000", 3, 30, now));
   require(radicc::is_week_offset_outside_timefree_range("20261122003000", 4, 30, now));
 
-  radicc::CommandOptions options;
-  options.url = "https://radiko.jp/#!/ts/JORF/20200101000000";
-  bool rejected_old_url = false;
-  try {
-    radicc::resolve_record_command(options, 7);
-  } catch (const radicc::RadiccError& error) {
-    rejected_old_url = std::string(error.what()).find("outside the available 7-day Radiko timefree range")
-        != std::string::npos;
-  }
-  require(rejected_old_url);
+}
 
+// The public API: requests are validated before any network access, and messages go to
+// the request's log callback.
+void test_record_request_validation() {
+  std::vector<std::pair<radicc::LogLevel, std::string>> messages;
+  radicc::RecordRequest request;
+  request.url = "https://radiko.jp/#!/ts/JORF/20200101000000";
+  request.output_dir = "unused";
+  request.log = [&](radicc::LogLevel level, const std::string& message) { messages.emplace_back(level, message); };
+
+  std::string message;
+  try {
+    radicc::resolve(request);
+  } catch (const radicc::RadiccError& error) {
+    message = error.what();
+  }
+  require(message.find("outside the available 7-day Radiko timefree range") != std::string::npos);
+  require(!messages.empty() && messages.front().first == radicc::LogLevel::info);
+
+  // A throwing callback does not change the outcome.
+  request.log = [](radicc::LogLevel, const std::string&) { throw std::runtime_error("ignored"); };
+  require(throws_radicc_error([&] { radicc::resolve(request); }));
+
+  auto invalid = [](auto modify) {
+    radicc::RecordRequest bad;
+    bad.station_id = "JORF";
+    bad.ft = "20200101000000";
+    bad.output_dir = "unused";
+    bad.log = [](radicc::LogLevel, const std::string&) {};
+    modify(bad);
+    std::string error_message;
+    try {
+      radicc::resolve(bad);
+    } catch (const radicc::RadiccError& error) {
+      error_message = error.what();
+    }
+    return error_message;
+  };
+  require(invalid([](radicc::RecordRequest& r) { r.output_dir.clear(); }).find("output_dir") != std::string::npos);
+  require(invalid([](radicc::RecordRequest& r) { r.url = "https://radiko.jp/#!/ts/JORF/20200101000000"; })
+      .find("either station_id and ft, or url") != std::string::npos);
+  require(invalid([](radicc::RecordRequest& r) { r.station_id.clear(); r.ft.clear(); })
+      .find("either station_id and ft, or url") != std::string::npos);
+  require(invalid([](radicc::RecordRequest& r) { r.ft = "2020010100"; }).find("valid ft") != std::string::npos);
+  require(invalid([](radicc::RecordRequest& r) { r.station_id.clear(); r.ft.clear(); r.url = "https://example.com/"; })
+      .find("Invalid Radiko timeshift URL") != std::string::npos);
+}
+
+void test_cli_request_selection() {
   radicc::CommandOptions ambiguous;
   ambiguous.target = "Programme";
   ambiguous.id = "programme";
-  require(throws_radicc_error([&] { radicc::resolve_record_command(ambiguous, 7); }));
+  require(throws_radicc_error([&] { radicc::build_record_request(ambiguous); }));
   ambiguous.id.clear();
   ambiguous.url = "https://radiko.jp/#!/ts/JORF/20200101000000";
-  require(throws_radicc_error([&] { radicc::resolve_record_command(ambiguous, 7); }));
+  require(throws_radicc_error([&] { radicc::build_record_request(ambiguous); }));
+  require(throws_radicc_error([&] { radicc::build_record_request(radicc::CommandOptions{}); }));
+
+  radicc::CommandOptions url_mode;
+  url_mode.url = "https://radiko.jp/#!/ts/JORF/20200101000000";
+  url_mode.output = "out";
+  url_mode.filename = "x";
+  const auto request = radicc::build_record_request(url_mode);
+  require(request.url == url_mode.url && request.output_dir == "out" && request.filename == "x");
+  require(request.station_id.empty() && request.ft.empty());
 }
 
 void test_timefree_entitlement_parsing() {
@@ -329,7 +442,6 @@ void test_timefree_entitlement_parsing() {
   require(login->has_timefree30 == true);
 }
 
-#ifdef RADICC_TEST_CLI
 radicc::CommandOptions parse(const std::string& command, std::vector<std::string> args) {
   args.insert(args.begin(), {"radicc", command});
   std::vector<char*> argv;
@@ -354,13 +466,15 @@ void test_arguments() {
   require(throws_radicc_error([] { parse("list", {"-1w"}); }));
   require(throws_radicc_error([] { parse("fetch", {"--bogus"}); }));
 }
-#endif
 
 }  // namespace
 
 int main() {
   test_date_arithmetic();
   test_timefree_url();
+  test_extract_http_status();
+  test_curl_config_option();
+  test_cancellation();
   test_decode_xml_entities();
   test_output_path_sanitizes_generated_names();
   test_output_path_keeps_apostrophe();
@@ -371,9 +485,9 @@ int main() {
   test_program_configs();
   test_week_offset_selection();
   test_timefree_range();
+  test_record_request_validation();
+  test_cli_request_selection();
   test_timefree_entitlement_parsing();
-#ifdef RADICC_TEST_CLI
   test_arguments();
-#endif
   return 0;
 }

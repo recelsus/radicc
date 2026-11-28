@@ -3,11 +3,11 @@
 #include "core/radiko_programs_xml.h"
 #include "utils/date.h"
 #include "utils/error.h"
+#include "utils/log.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <ctime>
-#include <iostream>
 #include <limits>
 #include <utility>
 
@@ -30,8 +30,6 @@ class ScheduleFailures {
     if (result.status == ScheduleFetchStatus::invalid) invalid_ = true;
     return result.ok();
   }
-
-  bool any() const { return unreachable_ || http_error_ || rejected_ || invalid_; }
 
   void throw_if_any() const {
     if (unreachable_) {
@@ -179,9 +177,8 @@ std::vector<ProgramEventInfo> list_programs_by_station_date(
   auto daily = fetch_daily_programs(station_id, yyyymmdd);
   if (failures.accept(daily) && !daily.programs.empty()) return std::move(daily.programs);
 
-  std::cerr << "Warning: date schedule was " << (daily.ok() ? "empty" : "unavailable")
-            << "; falling back to weekly schedule: "
-            << station_id << " " << yyyymmdd << std::endl;
+  log_warning(std::string("Date schedule was ") + (daily.ok() ? "empty" : "unavailable")
+      + "; falling back to weekly schedule: " + station_id + " " + yyyymmdd);
   // A broadcast day runs from 05:00 to 05:00 the next day.
   const std::string range_start = yyyymmdd + "050000";
   const std::string range_end = next_date + "050000";

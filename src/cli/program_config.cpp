@@ -1,7 +1,7 @@
-#include "core/program_config.h"
+#include "cli/program_config.h"
 
 #include "utils/error.h"
-#include "utils/environment.h"
+#include "cli/environment.h"
 
 #include <algorithm>
 #include <charconv>

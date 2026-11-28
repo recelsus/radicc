@@ -1,6 +1,6 @@
 #pragma once
 
-#include "app/command_options.h"
+#include "cli/command_options.h"
 
 namespace radicc {
 

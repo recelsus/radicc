@@ -11,16 +11,16 @@
 
 ## Dependencies
 
-- FFmpeg ライブラリ（libavformat, libavcodec, libavutil）と pkg-config
-  - Arch: `sudo pacman -S ffmpeg`
-  - Ubuntu/Debian: `sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev pkg-config`
+- FFmpeg ライブラリ（libavformat, libavcodec, libavutil）、pkg-config、実行時の `curl`
+  - Arch: `sudo pacman -S ffmpeg curl`
+  - Ubuntu/Debian: `sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev pkg-config curl`
   - macOS: `brew install ffmpeg pkg-config`
 
 FFmpeg は外部の実行時依存です。Radicc は FFmpeg を vendor 化、同梱、静的リンクしません。
 配信用 package では、各 package manager の FFmpeg package に依存させます。
 
 - Homebrew: `depends_on "ffmpeg"`
-- Arch Linux/AUR: `depends=('ffmpeg')`
+- Arch Linux/AUR: `depends=('ffmpeg' 'curl')`
 
 ## Build
 
@@ -41,11 +41,40 @@ add_subdirectory(path/to/radicc)
 target_link_libraries(your_server PRIVATE radicc::core)
 ```
 
-`service/record_service.h` の `radicc::execute_record_request(options)` が録音・情報解決の入口です。`radicc::CommandOptions` の `url` で単発録音を指定し、`fetch_only = true` で録音せず解決します。結果には保存先と番組情報が含まれます。アプリケーションエラーは `radicc::RadiccError` として通知されます。ライブラリには FFmpeg と実行時の `curl` が必要です。HTTP 処理とサーバーの配備は利用側のプロジェクトで行います。
+公開ヘッダーは `include/radicc/` 以下のみです。
+
+| ヘッダー | 内容 |
+|---|---|
+| `<radicc/record.h>` | `RecordRequest`、`RecordResult`、`record()`、`resolve()` |
+| `<radicc/log.h>` | `LogLevel`、`LogCallback` |
+| `<radicc/error.h>` | `RadiccError` |
+| `<radicc/cancellation.h>` | `request_cancellation()`、`reset_cancellation()`、`remove_pending_recordings()` |
+
+```cpp
+#include <radicc/record.h>
+
+radicc::RecordRequest request;
+request.station_id = "JORF";            // または request.url = "https://radiko.jp/#!/ts/JORF/20260322003000"
+request.ft = "20260322003000";
+request.output_dir = "/srv/recordings";
+request.credentials = radicc::RadikoCredentials{user, pass};  // 任意
+request.log = [](radicc::LogLevel level, const std::string& message) { /* ... */ };
+
+radicc::RecordResult result = radicc::record(request);  // または radicc::resolve(request)
+```
+
+- `record()` は録音し、`resolve()` は録音せずに同じメタデータと保存先を返します。失敗時はどちらも `radicc::RadiccError` を投げます。
+- 番組は必ず Radiko の番組表で確認し、終了時刻と既定のメタデータを取得します。リクエストの `title`、`artist`、`image_url` を指定すると、ファイル名とタグにはその値を使います。
+- ライブラリは環境変数や `.conf` を読みません。保存先と認証情報はリクエストで渡します。認証情報は stdin 経由で `curl` に渡すため、プロセス一覧には出ません。
+- 進行状況は `log` コールバックに（呼び出したスレッドで同期的に）渡されます。未設定なら stderr に出力します。
+- 録音は保存先と同じディレクトリの一時ファイル `.radicc-*.m4a.part` に書き、完了後に正式な名前へ移動します。
+- ライブラリはシグナルを処理しません。SIGINT/SIGTERM で終了するホストは、ハンドラから `radicc::request_cancellation()`（async-signal-safe）を呼べます。実行中の処理は一時ファイルを削除し、ログアウトしてから `RadiccError("Interrupted.")` を投げます。すぐに終了する場合は `radicc::remove_pending_recordings()` を呼びます。取り消しは現在プロセス全体に効きます。リクエスト単位の取り消しは、将来のバージョンで追加するかもしれません。
+
+ライブラリには FFmpeg と実行時の `curl` が必要です。HTTP 処理とサーバーの配備は利用側のプロジェクトで行います。
 
 ## Environment Variables
 
-Radiko のログイン情報と既定の保存先は、プロセスの環境変数で指定します。ログイン情報は任意です。
+CLI では、Radiko のログイン情報と既定の保存先をプロセスの環境変数で指定します。ログイン情報は任意です。ライブラリは環境変数を読みません。
 
 ```bash
 export RADIKO_USER=you@example.com
@@ -82,6 +111,12 @@ img:
 
 保存先ディレクトリは `-o`、`RADICC_DIR`、実行ディレクトリ `./` の順です。番組設定に `dir` があれば、その下に保存します。ファイル名は通常 `<番組名>-YYYYMMDD.m4a` です。`-f` はファイル名を指定し、`.m4a` を省略すると自動で付けます。`-f` にパスは指定できず、指定した場合は `date_offset` によるファイル名の日付補正は適用されません。
 
+## Recording and Cancellation
+
+`rec` はログインや番組表の取得前に保存先のルートへ書き込めるか確認します。番組を特定した後、保存先のサブディレクトリも確認します。録音は保存先の隣に一時ファイルとして書き込み、完了時だけ正式名へ移動します。`fetch` は保存先を解決しますが、ディレクトリやファイルは作成しません。
+
+CLI では最初の Ctrl-C で取り消しを要求し、通信や録音を止めて、一時ファイルの削除とログアウトを終えてから終了コード 130 で終了します。2 回目の Ctrl-C は即座に終了します。ライブラリ利用側は `<radicc/cancellation.h>` からプロセス全体の取り消しを要求できます。再び処理を始める前には `reset_cancellation()` を呼びます。
+
 ## Usage
 
 ### `rec`
@@ -116,7 +151,7 @@ img:
 ./radicc list --station-id JORF --date 20260327 --json
 ```
 
-- `--date` 省略時は実行時の JST 当日
+- `--date` 省略時は実行時の JST 当日、前日、翌日の順に試します
 - 通常出力は整形リスト
 - `--json` は `fzf` などに渡しやすい配列 JSON
 - 各要素には `https://radiko.jp/#!/ts/{station_id}/{ft}` 形式のURLを作成しています
@@ -128,6 +163,7 @@ img:
 - `-t, --target <name>`: `.conf` の `name` で指定
 - `-i, --id <id>`: `.conf` の `id` で指定
 - `-u, --url <url>`: URLモード（番組設定ファイル非参照）
+- `-t`、`-i`、`--url` のいずれか 1 つだけを指定します
 - `-o, --output <dir>`: 保存先ディレクトリ
 - `-f, --filename <name>`: 出力ファイル名
 - `--date-offset <days>`: ファイル名の日付を過去側へ補正

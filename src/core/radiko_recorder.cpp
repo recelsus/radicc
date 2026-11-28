@@ -1,6 +1,8 @@
 #include "core/radiko_recorder.h"
 
+#include "core/cancellation.h"
 #include "utils/error.h"
+#include "utils/log.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -15,7 +17,6 @@ extern "C" {
 #include <climits>
 #include <cstring>
 #include <filesystem>
-#include <iostream>
 #include <memory>
 #include <random>
 #include <system_error>
@@ -199,7 +200,7 @@ std::string av_error_to_string(int errnum) {
 }
 
 bool log_failure(const std::string& message) {
-  std::cerr << "libav: " << message << "\n";
+  log_error("libav: " + message);
   g_last_libav_error = message;
   return false;
 }
@@ -215,9 +216,17 @@ int find_stream_index(const AVFormatContext* input, AVMediaType type) {
   return -1;
 }
 
+// Polled by libav during blocking I/O; a non-zero result aborts it with AVERROR_EXIT.
+int interrupt_requested(void*) {
+  return cancellation_requested() ? 1 : 0;
+}
+const AVIOInterruptCB kInterruptCallback{interrupt_requested, nullptr};
+
 // avformat_open_input frees the context and leaves it null on failure.
 int open_input(InputPtr& input, const std::string& url, AVDictionary** options) {
-  AVFormatContext* raw = nullptr;
+  AVFormatContext* raw = avformat_alloc_context();
+  if (!raw) return AVERROR(ENOMEM);
+  raw->interrupt_callback = kInterruptCallback;
   const int rc = avformat_open_input(&raw, url.c_str(), nullptr, options);
   input.reset(raw);
   return rc;
@@ -279,7 +288,7 @@ class AudioRemuxer {
     if (open_output(in_audio, true, image_added)) return true;
     if (!image_added) return false;
 
-    std::cerr << "libav: cover image failed; retrying with audio only\n";
+    log_warning("libav: cover image failed; retrying with audio only");
     output_.reset();
     bsf_.reset();
     out_audio_ = nullptr;
@@ -294,6 +303,7 @@ class AudioRemuxer {
     int rc = avformat_alloc_output_context2(&raw, nullptr, "mp4", output_path_.c_str());
     if (rc < 0) return log_failure("avformat_alloc_output_context2 failed", rc);
     output_.reset(raw);
+    raw->interrupt_callback = kInterruptCallback;
 
     out_audio_ = avformat_new_stream(raw, nullptr);
     if (!out_audio_) return log_failure("avformat_new_stream (audio) returned null");
@@ -315,7 +325,7 @@ class AudioRemuxer {
     if (!metadata_.album.empty()) av_dict_set(&raw->metadata, "album", metadata_.album.c_str(), 0);
 
     if (!(raw->oformat->flags & AVFMT_NOFILE)) {
-      rc = avio_open(&raw->pb, output_path_.c_str(), AVIO_FLAG_WRITE);
+      rc = avio_open2(&raw->pb, output_path_.c_str(), AVIO_FLAG_WRITE, &raw->interrupt_callback, nullptr);
       if (rc < 0) return log_failure("avio_open failed for " + output_path_, rc);
     }
     rc = avformat_write_header(raw, nullptr);
@@ -331,7 +341,7 @@ class AudioRemuxer {
     InputPtr image;
     const int rc = open_input(image, metadata_.image_url, nullptr);
     if (rc < 0) {
-      std::cerr << "libav: avformat_open_input(image) failed: " << av_error_to_string(rc) << " (non-fatal)\n";
+      log_warning("libav: avformat_open_input(image) failed: " + av_error_to_string(rc) + " (non-fatal)");
       return {};
     }
     if (avformat_find_stream_info(image.get(), nullptr) < 0) return {};
@@ -471,13 +481,14 @@ void record_radiko(
   g_last_libav_error.clear();
   for (std::size_t source_index = 0; source_index < stream_plan.sources.size(); ++source_index) {
     const auto& source = stream_plan.sources[source_index];
-    std::cerr << "libav: trying source " << source_index
-              << " with " << source.chunks.size() << " chunks\n";
+    log_info("libav: trying source " + std::to_string(source_index)
+        + " with " + std::to_string(source.chunks.size()) + " chunks");
     if (record_source(stream_plan, source, temporary.path(), metadata)) {
       temporary.commit(output_path);
       return;
     }
-    std::cerr << "libav: source " << source_index << " failed\n";
+    throw_if_cancelled();
+    log_warning("libav: source " + std::to_string(source_index) + " failed");
   }
   fail("Failed to record the broadcast: "
       + (g_last_libav_error.empty() ? std::string("no stream source is available") : g_last_libav_error));

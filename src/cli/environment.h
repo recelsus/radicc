@@ -1,13 +1,12 @@
 #pragma once
+#include <radicc/record.h>
+
 #include <optional>
 #include <string>
 
 namespace radicc {
 
-struct RadikoCredentials {
-  std::string user;
-  std::string pass;
-};
+// The CLI reads its configuration from the environment; the library never does.
 
 // $XDG_CONFIG_HOME/radicc, or ~/.config/radicc. Throws RadiccError if neither is available.
 std::string get_config_directory();

@@ -10,15 +10,15 @@ Recording uses FFmpeg libraries (`libavformat` / `libavcodec` / `libavutil`) for
 
 ## Dependencies
 
-- FFmpeg libraries and pkg-config
-  - Arch: `sudo pacman -S ffmpeg`
-  - Ubuntu/Debian: `sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev pkg-config`
+- FFmpeg libraries, pkg-config and the `curl` executable
+  - Arch: `sudo pacman -S ffmpeg curl`
+  - Ubuntu/Debian: `sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev pkg-config curl`
   - macOS: `brew install ffmpeg pkg-config`
 
 FFmpeg is an external runtime dependency. Radicc does not vendor, bundle, or statically link FFmpeg. Package manager builds should depend on the platform FFmpeg package instead:
 
 - Homebrew: `depends_on "ffmpeg"`
-- Arch Linux/AUR: `depends=('ffmpeg')`
+- Arch Linux/AUR: `depends=('ffmpeg' 'curl')`
 
 ## Build
 
@@ -41,11 +41,40 @@ add_subdirectory(path/to/radicc)
 target_link_libraries(your_server PRIVATE radicc::core)
 ```
 
-Include `service/record_service.h` and call `radicc::execute_record_request(options)` with a `radicc::CommandOptions`. Set `options.url` for a one-off recording, or `options.fetch_only = true` to resolve without recording. The function returns paths and programme metadata and throws `radicc::RadiccError` for application errors. The library requires FFmpeg and the `curl` executable at runtime. HTTP handling and server deployment belong in the consuming project.
+Only the headers under `include/radicc/` are public:
+
+| Header | Contents |
+|---|---|
+| `<radicc/record.h>` | `RecordRequest`, `RecordResult`, `record()`, `resolve()` |
+| `<radicc/log.h>` | `LogLevel`, `LogCallback` |
+| `<radicc/error.h>` | `RadiccError` |
+| `<radicc/cancellation.h>` | `request_cancellation()`, `reset_cancellation()`, `remove_pending_recordings()` |
+
+```cpp
+#include <radicc/record.h>
+
+radicc::RecordRequest request;
+request.station_id = "JORF";            // or request.url = "https://radiko.jp/#!/ts/JORF/20260322003000"
+request.ft = "20260322003000";
+request.output_dir = "/srv/recordings";
+request.credentials = radicc::RadikoCredentials{user, pass};  // optional
+request.log = [](radicc::LogLevel level, const std::string& message) { /* ... */ };
+
+radicc::RecordResult result = radicc::record(request);  // or radicc::resolve(request)
+```
+
+- `record()` records the broadcast; `resolve()` returns the same metadata and destination without recording. Both throw `radicc::RadiccError` on failure.
+- The broadcast is always looked up in Radiko's programme schedule, which supplies the end time and default metadata. `title`, `artist` and `image_url` in the request override the schedule values for the file name and tags.
+- The library does not read environment variables or `.conf` files; pass the output directory and credentials in the request. Credentials reach `curl` through stdin and never appear in the process list.
+- Progress messages go to the `log` callback (synchronously, on the calling thread), or to stderr when it is not set.
+- Recordings are written to a temporary `.radicc-*.m4a.part` file beside the destination and moved into place when complete.
+- Signals are not handled by the library. A host that shuts down on SIGINT/SIGTERM can call `radicc::request_cancellation()` from its handler (async-signal-safe): running calls stop, remove their temporary files, log out and throw `RadiccError("Interrupted.")`. To exit immediately instead, call `radicc::remove_pending_recordings()`. Cancellation currently applies to the whole process; per-request cancellation may be added in a future version.
+
+The library requires FFmpeg and the `curl` executable at runtime. HTTP handling and server deployment belong in the consuming project.
 
 ## Environment Variables
 
-Pass optional Radiko credentials and the default output directory through process environment variables:
+The CLI takes optional Radiko credentials and the default output directory from process environment variables (the library does not read them):
 
 ```bash
 export RADIKO_USER=you@example.com
@@ -87,6 +116,12 @@ The output directory is resolved in this order:
 3. current directory `./`
 
 The configured `dir`, when present, is appended as a subdirectory. The default filename is `<programme name>-YYYYMMDD.m4a`. Use `-f` to provide a filename; `.m4a` is added when omitted. `-f` does not accept a path, and `date_offset` does not change an explicit filename. Parent directories are created automatically.
+
+## Recording and Cancellation
+
+Before `rec` logs in or fetches a schedule, it checks whether the output root can be written. After resolving the programme, it also checks the destination subdirectory. A recording is written to a temporary file beside the destination and moved into place only after completion. `fetch` resolves the destination without creating directories or files.
+
+In the CLI, the first Ctrl-C requests cancellation. Radicc stops the current network or recording operation, removes the temporary file and logs out before exiting with status 130. A second Ctrl-C terminates immediately. Library callers can request process-wide cancellation through `<radicc/cancellation.h>` and call `reset_cancellation()` before starting new work.
 
 ## Subcommands
 
@@ -134,6 +169,7 @@ List one day of programs for a station.
 - `-t, --target <name>`: select by the `.conf` `name` field
 - `-i, --id <id>`: select by the `.conf` `id` field
 - `-u, --url <url>`: one-off URL mode
+- Choose exactly one of `-t`, `-i` and `--url`
 - `-o, --output <dir>`: output directory
 - `-f, --filename <name>`: output filename
 - `--date-offset <days>`: shift the filename date backward
@@ -151,6 +187,6 @@ Global options: `-h, --help` and `-v, --version`.
 ## Notes
 
 - Album is always the resolved title; artist is the configured `pfm` when set, or the fetched value otherwise.
-- Library logging is reduced to errors to avoid noisy per-segment messages.
+- Library progress is sent to the request's log callback, or to stderr when no callback is set.
 - Radicc is MIT licensed. FFmpeg remains an external dependency under its own licence terms.
 - The HTTP server is intended to live in a separate repository that links `radicc::core`.

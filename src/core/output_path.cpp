@@ -1,4 +1,4 @@
-#include "app/output_path.h"
+#include "core/output_path.h"
 
 #include "utils/date.h"
 #include "utils/error.h"
@@ -91,10 +91,6 @@ std::filesystem::path nearest_existing_path(const std::string& directory) {
 
 }  // namespace
 
-std::string resolve_output_root(const std::string& default_output_dir, const std::string& output_option) {
-  return with_trailing_separator(output_option.empty() ? default_output_dir : output_option);
-}
-
 void ensure_output_directory_writable(const std::string& directory) {
   const std::filesystem::path existing = nearest_existing_path(directory);
   std::error_code error;
@@ -119,15 +115,14 @@ void ensure_output_directory_writable(const std::string& directory) {
 }
 
 OutputPaths resolve_output_paths(
-    const std::string& default_output_dir,
-    const std::string& output_option,
+    const std::string& output_dir,
     const std::string& filename_option,
     const std::string& title,
     const std::string& dir_name,
     const std::string& ft,
     int date_offset) {
   OutputPaths paths;
-  paths.output_dir = resolve_output_root(default_output_dir, output_option);
+  paths.output_dir = with_trailing_separator(output_dir);
   paths.dir_name = dir_name.empty() ? std::string() : sanitize_filename_component(dir_name);
   paths.filename = build_filename(filename_option, title, ft, date_offset);
 

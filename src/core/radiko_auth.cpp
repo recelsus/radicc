@@ -2,10 +2,10 @@
 
 #include "core/radiko_http.h"
 #include "utils/base64.h"
+#include "utils/log.h"
 
 #include <cctype>
 #include <charconv>
-#include <iostream>
 #include <sstream>
 
 namespace radicc {
@@ -67,9 +67,9 @@ std::optional<bool> find_json_boolish(const std::string& body, const std::string
 
 std::optional<bool> check_timefree30_entitlement(const std::string& session_id) {
   const auto body = curl_text(curl_command({
-      "--show-error", "--fail",
-      "--cookie", "radiko_session=" + session_id,
-      "https://radiko.jp/ap/member/webapi/v2/member/login/check"}));
+      "--fail", "--config", "-",
+      "https://radiko.jp/ap/member/webapi/v2/member/login/check"}),
+      curl_config_option("cookie", "radiko_session=" + session_id));
   if (!body) return std::nullopt;
   return parse_timefree30_check_response(*body);
 }
@@ -117,20 +117,20 @@ std::optional<RadikoLoginSession> parse_radiko_login_response(const std::string&
 std::optional<RadikoLoginSession> login_to_radiko(const std::string& mail, const std::string& password) {
   if (mail.empty() || password.empty()) return std::nullopt;
 
-  // The password goes through stdin so it does not appear in the process list.
+  // Credentials go through stdin (curl --config -) so they do not appear in the process list.
   const auto body = curl_text(curl_command({
-      "--request", "POST",
-      "--data-urlencode", "mail=" + mail,
-      "--data-urlencode", "pass@-",
-      "https://radiko.jp/v4/api/member/login"}), password);
+      "--request", "POST", "--config", "-",
+      "https://radiko.jp/v4/api/member/login"}),
+      curl_config_option("data-urlencode", "mail=" + mail)
+      + curl_config_option("data-urlencode", "pass=" + password));
   if (!body) {
-    std::cerr << "Error: Failed to execute login command.\n";
+    log_error("Failed to execute the Radiko login command.");
     return std::nullopt;
   }
 
   auto session = parse_radiko_login_response(*body);
   if (!session) {
-    std::cerr << "Login failed: Radiko session not found.\n";
+    log_warning("Login failed: Radiko session not found.");
     return std::nullopt;
   }
   if (!session->has_timefree30) session->has_timefree30 = check_timefree30_entitlement(session->session_id);
@@ -147,7 +147,7 @@ std::optional<RadikoAuthState> authorize_radiko(const std::string& session_id) {
       "--output", "/dev/null",
       "https://radiko.jp/v2/api/auth1"}));
   if (!auth1_headers) {
-    std::cerr << "Error: Failed to execute auth1 command.\n";
+    log_error("Failed to execute the Radiko auth1 command.");
     return std::nullopt;
   }
 
@@ -157,34 +157,38 @@ std::optional<RadikoAuthState> authorize_radiko(const std::string& session_id) {
   const auto keyoffset = keyoffset_text ? parse_int(*keyoffset_text) : std::nullopt;
   const auto keylength = keylength_text ? parse_int(*keylength_text) : std::nullopt;
   constexpr int kAuthKeySize = sizeof(kAuthKeyValue) - 1;
-  if (!authtoken || !keyoffset || !keylength || *keyoffset < 0 || *keylength <= 0
-      || *keyoffset + *keylength > kAuthKeySize) {
-    std::cerr << "Authorization failed: Required fields not found.\n";
+  // Missing values become out of range; the comparisons cannot overflow.
+  const int offset = keyoffset.value_or(-1);
+  const int length = keylength.value_or(0);
+  if (!authtoken || offset < 0 || length <= 0 || offset > kAuthKeySize || length > kAuthKeySize - offset) {
+    log_error("Authorization failed: required auth1 fields not found.");
     return std::nullopt;
   }
 
   const std::string partialkey = encode_base64(
-      std::string_view(kAuthKeyValue).substr(static_cast<std::size_t>(*keyoffset), static_cast<std::size_t>(*keylength)));
+      std::string_view(kAuthKeyValue).substr(static_cast<std::size_t>(offset), static_cast<std::size_t>(length)));
   std::string auth2_url = "https://radiko.jp/v2/api/auth2";
   if (!session_id.empty()) auth2_url += "?radiko_session=" + session_id;
 
+  // The session ID (in the URL) and the auth token go through stdin, not argv.
   const auto auth2_body = curl_text(curl_command({
       "--header", "X-Radiko-Device: pc",
       "--header", "X-Radiko-User: dummy_user",
-      "--header", "X-Radiko-AuthToken: " + *authtoken,
       "--header", "X-Radiko-PartialKey: " + partialkey,
-      auth2_url}));
+      "--config", "-"}),
+      curl_config_option("header", "X-Radiko-AuthToken: " + *authtoken)
+      + curl_config_option("url", auth2_url));
   if (!auth2_body) return std::nullopt;
 
   const std::string normalized = trim_crlf(*auth2_body);
   if (normalized.empty() || normalized == "OUT") {
-    std::cerr << "Authorization failed: auth2 returned empty/OUT.\n";
+    log_error("Authorization failed: auth2 returned empty/OUT.");
     return std::nullopt;
   }
 
   const std::size_t comma = normalized.find(',');
   if (comma == std::string::npos || comma == 0) {
-    std::cerr << "Authorization failed: area_id not found.\n";
+    log_error("Authorization failed: area_id not found.");
     return std::nullopt;
   }
 
@@ -207,11 +211,12 @@ std::optional<bool> is_station_available_in_area(
 
 void logout_from_radiko(const std::string& radiko_session) {
   if (radiko_session.empty()) return;
+  // Not cancellable: logout is the clean-up that runs while an interrupt unwinds.
   std::string out;
   run_command_capture(curl_command({
-      "--request", "POST",
-      "--data-urlencode", "radiko_session=" + radiko_session,
-      "https://radiko.jp/v4/api/member/logout"}), out);
+      "--request", "POST", "--config", "-",
+      "https://radiko.jp/v4/api/member/logout"}), out,
+      curl_config_option("data-urlencode", "radiko_session=" + radiko_session), false);
 }
 
 }  // namespace radicc

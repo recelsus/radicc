@@ -1,6 +1,10 @@
 #include "core/radiko_http.h"
 
+#include "core/cancellation.h"
+#include "utils/error.h"
+
 #include <cerrno>
+#include <csignal>
 #include <string_view>
 #include <utility>
 
@@ -11,20 +15,7 @@
 namespace radicc {
 namespace {
 
-int extract_http_status(std::string& output) {
-  constexpr std::string_view marker = "\nRADICC_HTTP_STATUS:";
-  const std::size_t position = output.rfind(marker);
-  if (position == std::string::npos || output.size() != position + marker.size() + 4
-      || output.back() != '\n') return 0;
-
-  int status = 0;
-  for (std::size_t index = position + marker.size(); index < position + marker.size() + 3; ++index) {
-    if (output[index] < '0' || output[index] > '9') return 0;
-    status = status * 10 + (output[index] - '0');
-  }
-  output.erase(position);
-  return status;
-}
+constexpr std::string_view kHttpStatusMarker = "\nRADICC_HTTP_STATUS:";
 
 void close_pipe(int fds[2]) {
   close(fds[0]);
@@ -53,7 +44,18 @@ int make_pipe(int fds[2]) {
 int run_command_capture(
     const std::vector<std::string>& args,
     std::string& output,
-    const std::string& input) {
+    const std::string& input,
+    bool cancellable) {
+  if (args.empty()) return -1;
+  if (cancellable) throw_if_cancelled();
+
+  // Everything the child needs is prepared here: after fork in a multithreaded host,
+  // the child may only call async-signal-safe functions (no allocation).
+  std::vector<char*> argv;
+  argv.reserve(args.size() + 1);
+  for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
+  argv.push_back(nullptr);
+
   int out_pipe[2];
   int in_pipe[2];
   if (make_pipe(out_pipe) != 0) return -1;
@@ -64,16 +66,19 @@ int run_command_capture(
 
   pid_t pid = fork();
   if (pid == 0) {
+    // Do not run the parent's termination handlers before exec replaces them.
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGHUP, SIG_DFL);
     dup2(in_pipe[0], STDIN_FILENO);
     dup2(out_pipe[1], STDOUT_FILENO);
-    dup2(out_pipe[1], STDERR_FILENO);
+    const int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      dup2(devnull, STDERR_FILENO);
+      close(devnull);
+    }
     close_pipe(in_pipe);
     close_pipe(out_pipe);
-
-    std::vector<char*> argv;
-    argv.reserve(args.size() + 1);
-    for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
-    argv.push_back(nullptr);
     execvp(argv[0], argv.data());
     _exit(127);
   }
@@ -83,6 +88,7 @@ int run_command_capture(
     close_pipe(out_pipe);
     return -1;
   }
+  const int child_slot = cancellable ? track_child_process(pid) : -1;
 
   // Keep our copy of the read end open while writing so that a child which
   // exits early cannot raise SIGPIPE here; the small input fits in the buffer.
@@ -109,6 +115,8 @@ int run_command_capture(
   do {
     waited = waitpid(pid, &status, 0);
   } while (waited < 0 && errno == EINTR);
+  untrack_child_process(child_slot);
+  if (cancellable) throw_if_cancelled();
   if (waited < 0) return -1;
   if (WIFEXITED(status)) return WEXITSTATUS(status);
   return -1;
@@ -120,6 +128,37 @@ std::optional<std::string> curl_text(const std::vector<std::string>& args, const
   return result;
 }
 
+std::string curl_config_option(const std::string& name, const std::string& value) {
+  std::string line = name + " = \"";
+  for (const char ch : value) {
+    switch (ch) {
+      case '\\': line += "\\\\"; break;
+      case '"': line += "\\\""; break;
+      case '\n': line += "\\n"; break;
+      case '\r': line += "\\r"; break;
+      case '\t': line += "\\t"; break;
+      default: line.push_back(ch);
+    }
+  }
+  return line + "\"\n";
+}
+
+int extract_http_status(std::string& output) {
+  const std::size_t position = output.rfind(kHttpStatusMarker);
+  if (position == std::string::npos) return 0;
+  std::string status_text = output.substr(position + kHttpStatusMarker.size());
+  output.erase(position);
+
+  if (!status_text.empty() && status_text.back() == '\n') status_text.pop_back();
+  if (status_text.size() != 3) return 0;
+  int status = 0;
+  for (char ch : status_text) {
+    if (ch < '0' || ch > '9') return 0;
+    status = status * 10 + (ch - '0');
+  }
+  return status;
+}
+
 HttpFetchResult curl_get(const std::string& url) {
   constexpr int kCurlHttpError = 22;  // --fail and an HTTP status >= 400
   HttpFetchResult result;
@@ -127,7 +166,6 @@ HttpFetchResult curl_get(const std::string& url) {
   const int rc = run_command_capture({
       "curl",
       "--silent",
-      "--show-error",
       "--fail",
       "--location",
       "--compressed",
@@ -135,12 +173,15 @@ HttpFetchResult curl_get(const std::string& url) {
       "--max-time", "60",
       "--retry", "2",
       "--retry-delay", "1",
-      "--write-out", "\nRADICC_HTTP_STATUS:%{http_code}\n",
+      "--write-out", std::string(kHttpStatusMarker) + "%{http_code}\n",
       url,
   }, output);
   result.http_status = extract_http_status(output);
   if (rc == 0) {
-    if (result.http_status >= 200 && result.http_status < 400) {
+    // curl --fail can still return success for some authentication errors.
+    if (result.http_status >= 400) {
+      result.status = HttpFetchStatus::http_error;
+    } else {
       result.status = HttpFetchStatus::ok;
       result.body = std::move(output);
     }

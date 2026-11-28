@@ -1,10 +1,11 @@
-#include "app/command_options.h"
-#include "utils/error.h"
-#include "app/list_command.h"
-#include "app/record_command.h"
 #include "cli/arguments.h"
-#include "core/radiko_recorder.h"
+#include "cli/command_options.h"
+#include "cli/list_command.h"
+#include "cli/record_command.h"
 #include "version.h"
+
+#include <radicc/cancellation.h>
+#include <radicc/error.h>
 
 #include <csignal>
 #include <exception>
@@ -13,17 +14,37 @@
 
 namespace {
 
-// Remove partial recordings, then terminate with the default action for the signal.
+volatile std::sig_atomic_t g_received_signal = 0;
+
+// First signal: request cancellation so that the running operation unwinds normally
+// (temporary recordings are removed and a Radiko login is logged out). A second signal
+// stops waiting: remove partial recordings and terminate immediately.
 extern "C" void handle_termination_signal(int signal_number) {
-  radicc::remove_pending_recordings();
-  std::signal(signal_number, SIG_DFL);
-  std::raise(signal_number);
+  if (g_received_signal != 0) {
+    radicc::remove_pending_recordings();
+    std::signal(signal_number, SIG_DFL);
+    std::raise(signal_number);
+    return;
+  }
+  g_received_signal = signal_number;
+  radicc::request_cancellation();
 }
 
 void install_signal_handlers() {
   for (const int signal_number : {SIGINT, SIGTERM, SIGHUP}) {
     std::signal(signal_number, handle_termination_signal);
   }
+}
+
+// After clean-up, a received signal still terminates the process by that signal so
+// that callers see the conventional status (e.g. 130 for SIGINT).
+int finish(int exit_code) {
+  const int signal_number = g_received_signal;
+  if (signal_number != 0) {
+    std::signal(signal_number, SIG_DFL);
+    std::raise(signal_number);
+  }
+  return exit_code;
 }
 
 int print_missing_subcommand(const std::string& program_name) {
@@ -64,13 +85,13 @@ int main(int argc, char* argv[]) {
     options.fetch_only = command == "fetch";
     parse_arguments(program_name, command, argc, argv, 2, options);
 
-    if (command == "list") return run_list_command(options);
-    return run_record_command(options);
+    if (command == "list") return finish(run_list_command(options));
+    return finish(run_record_command(options));
   } catch (const RadiccError& error) {
     std::cerr << "Error: " << error.what() << std::endl;
-    return 1;
+    return finish(1);
   } catch (const std::exception& error) {
     std::cerr << "Unexpected error: " << error.what() << std::endl;
-    return 1;
+    return finish(1);
   }
 }

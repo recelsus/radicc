@@ -2,9 +2,9 @@
 
 #include "core/radiko_http.h"
 #include "utils/date.h"
+#include "utils/log.h"
 
 #include <cstdint>
-#include <iostream>
 #include <optional>
 #include <random>
 #include <regex>
@@ -93,7 +93,7 @@ std::optional<RadikoStreamPlan> build_timefree_stream_plan(
 
   const std::string lsid = generate_lsid();
   for (const auto& base_url : playlist_urls) {
-    std::cerr << "Timefree playlist source: " << url_origin(base_url) << std::endl;
+    log_info("Timefree playlist source: " + url_origin(base_url));
     RadikoStreamSource source;
     std::int64_t seek_timestamp = start_unixtime;
     int remaining_seconds = static_cast<int>(end_unixtime - start_unixtime);

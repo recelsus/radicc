@@ -17,62 +17,48 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_library(radicc_utils
-  src/utils/base64.cpp
-  src/utils/date.cpp
-  src/utils/environment.cpp
-  src/utils/text.cpp
-)
-target_include_directories(radicc_utils PUBLIC
-  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
-  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src>
-  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-)
-
-add_library(radicc_radiko
-  src/app/output_path.cpp
-  src/app/record_resolver.cpp
-  src/core/program_config.cpp
+# The library. Consumers see only include/ (#include <radicc/...>); everything under
+# src/ is internal and visible to this project's own targets only.
+add_library(radicc_core
+  src/core/cancellation.cpp
+  src/core/output_path.cpp
   src/core/radiko_auth.cpp
   src/core/radiko_http.cpp
-  src/core/radiko_stream.cpp
-  src/core/url_parser.cpp
   src/core/radiko_programs.cpp
   src/core/radiko_programs_xml.cpp
-)
-target_include_directories(radicc_radiko PUBLIC
-  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
-  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src>
-  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-)
-target_link_libraries(radicc_radiko PUBLIC radicc_utils)
-
-add_library(radicc_recording
-  src/service/record_service.cpp
   src/core/radiko_recorder.cpp
+  src/core/radiko_stream.cpp
+  src/core/url_parser.cpp
+  src/service/record.cpp
+  src/utils/base64.cpp
+  src/utils/date.cpp
+  src/utils/log.cpp
+  src/utils/text.cpp
 )
-target_include_directories(radicc_recording PUBLIC
-  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
-  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src>
-  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+target_include_directories(radicc_core
+  PUBLIC
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
 )
-target_link_libraries(radicc_recording PUBLIC radicc_radiko)
-add_library(radicc::core ALIAS radicc_recording)
+add_library(radicc::core ALIAS radicc_core)
 
 if(RADICC_BUILD_CLI)
+  # CLI-only code (.conf files, environment variables, output formats). It also uses
+  # the library's internal headers, so it adds src/ to its own include path.
   add_library(radicc_cli
-    src/app/list_command.cpp
-    src/app/record_command.cpp
     src/cli/arguments.cpp
+    src/cli/environment.cpp
+    src/cli/list_command.cpp
+    src/cli/program_config.cpp
+    src/cli/record_command.cpp
+    src/cli/record_resolver.cpp
   )
-  target_include_directories(radicc_cli PUBLIC
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src>
-  )
+  target_include_directories(radicc_cli PUBLIC ${PROJECT_SOURCE_DIR}/src)
   target_link_libraries(radicc_cli PUBLIC radicc::core)
 
   add_executable(radicc src/main.cpp)
-  target_include_directories(radicc PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src)
   target_link_libraries(radicc PRIVATE radicc_cli)
 endif()
 
@@ -215,21 +201,14 @@ if (NOT _radicc_ffmpeg_found)
 endif()
 
 message(STATUS "libav* found")
-target_link_libraries(radicc_recording PUBLIC radicc_ffmpeg)
+target_link_libraries(radicc_core PRIVATE radicc_ffmpeg)
 
-if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
+# The tests cover the library and the CLI, so they are built together with the CLI.
+if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND RADICC_BUILD_CLI)
   add_executable(radicc_tests
     tests/app_tests.cpp
   )
-  target_include_directories(radicc_tests PRIVATE
-    ${PROJECT_SOURCE_DIR}
-    ${PROJECT_SOURCE_DIR}/src
-  )
-  if(RADICC_BUILD_CLI)
-    target_link_libraries(radicc_tests PRIVATE radicc_cli)
-    target_compile_definitions(radicc_tests PRIVATE RADICC_TEST_CLI)
-  else()
-    target_link_libraries(radicc_tests PRIVATE radicc::core)
-  endif()
+  find_package(Threads REQUIRED)
+  target_link_libraries(radicc_tests PRIVATE radicc_cli Threads::Threads)
   add_test(NAME radicc_tests COMMAND radicc_tests)
 endif()
