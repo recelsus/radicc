@@ -107,7 +107,7 @@ date_offset: 0
 # img: https://example.com/cover.jpg
 ```
 
-`name` and `station` are required. `id`, `dir`, `date_offset`, `pfm`, and `img` are optional. `dir` is a subdirectory of the output root; `date_offset` is a non-negative integer that shifts only an automatically generated filename's date. Non-empty `pfm` and `img` values take precedence over programme data. Use `-t "Program Title"` to select by name or `-i my-program` to select by id. Duplicate matches are errors. Blank lines and full-line `#` comments are allowed. Values may be bare or enclosed in matching single or double quotes. Unknown or duplicate keys are errors.
+`name` and `station` are required. `id`, `dir`, `date_offset`, `pfm`, and `img` are optional. A single-name `dir` is a subdirectory of the output root. An absolute or `~/` `dir` is the complete destination unless `-o` is given; `-o` then takes precedence. `date_offset` is a non-negative integer that shifts only an automatically generated filename's date. Non-empty `pfm` and `img` values take precedence over programme data. Use `-t "Program Title"` to select by name or `-i my-program` to select by id. Duplicate matches are errors. Blank lines and full-line `#` comments are allowed. Values may be bare or enclosed in matching single or double quotes. Unknown or duplicate keys are errors.
 
 The programme is discovered by `name + station` in the weekly schedule, using the nearest completed broadcast. URL mode does not read programme files.
 
@@ -120,10 +120,11 @@ With `--url`, use `-N` (`-1` to `-30`) to select the Nth previous distinct broad
 The output directory is resolved in this order:
 
 1. `-o` directory
-2. `RADICC_DIR`
-3. current directory `./`
+2. Absolute or `~/` `dir` in the selected programme's `.conf`
+3. `RADICC_DIR`
+4. current directory `./`
 
-The configured `dir`, when present, is appended as a subdirectory. The default filename is `<programme name>-YYYYMMDD.m4a`. Use `-f` to provide a filename; `.m4a` is added when omitted. `-f` does not accept a path, and `date_offset` does not change an explicit filename. Parent directories are created automatically.
+A relative `dir` is appended as one subdirectory; an absolute or `~/` `dir` names the complete destination. The default filename is `<programme name>-YYYYMMDD.m4a`. Use `-f` to provide a filename; `.m4a` is added when omitted. `-f` does not accept a path, and `date_offset` does not change an explicit filename. Parent directories are created automatically.
 
 ## Recording and Cancellation
 

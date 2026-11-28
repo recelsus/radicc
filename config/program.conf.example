@@ -10,6 +10,8 @@ id: my-program
 
 # Optional subdirectory beneath -o or RADICC_DIR.
 dir: Program Title
+# To use a complete destination for this programme instead, replace the line above:
+# dir: ~/Music/Radio/Program Title
 
 # Shift the date in the generated filename only; this does not select a broadcast.
 date_offset: 0

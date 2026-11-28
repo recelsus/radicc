@@ -20,6 +20,7 @@
 
 #include <filesystem>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <set>
@@ -203,6 +204,29 @@ void test_separate_output_dir_and_filename() {
   }));
   require(throws_radicc_error([&] {
     radicc::resolve_output_paths("./", "guest.mp3", "Programme", "", ft, 0);
+  }));
+}
+
+void test_configured_output_directory() {
+  radicc::RecordRequest request;
+  request.output_dir = "./";
+  radicc::apply_configured_directory("Weekly", false, request);
+  require(request.output_dir == "./" && request.subdirectory == "Weekly");
+
+  const char* home = std::getenv("HOME");
+  require(home && *home);
+  radicc::apply_configured_directory("~/Music/Radio/Programme", false, request);
+  require(request.output_dir == std::string(home) + "/Music/Radio/Programme");
+  require(request.subdirectory.empty());
+
+  request.output_dir = "/explicit/output";
+  radicc::apply_configured_directory("~/Music/Radio/Programme", true, request);
+  require(request.output_dir == "/explicit/output" && request.subdirectory.empty());
+  require(throws_radicc_error([&] {
+    radicc::apply_configured_directory("~Music/Radio", false, request);
+  }));
+  require(throws_radicc_error([&] {
+    radicc::apply_configured_directory("Music/Radio", false, request);
   }));
 }
 
@@ -836,6 +860,7 @@ int main() {
   test_output_path_keeps_apostrophe();
   test_output_path_date_offset();
   test_separate_output_dir_and_filename();
+  test_configured_output_directory();
   test_output_directory_writable_check();
   test_failed_recording_preserves_output();
   test_timefree_playlist_check();
