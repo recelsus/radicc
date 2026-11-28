@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 namespace radicc {
@@ -97,6 +98,154 @@ std::optional<ProgramEventInfo> find_program_by_station_ft(
   return std::nullopt;
 }
 
+namespace {
+
+// Distinct broadcasts with the original's title that ended by the original's start,
+// newest first. Segments of one broadcast share an event ID and count once.
+std::vector<const ProgramEventInfo*> distinct_previous_programs(
+    const std::vector<ProgramEventInfo>& programs,
+    const ProgramEventInfo& original) {
+  std::vector<const ProgramEventInfo*> candidates;
+  if (original.title.empty() || !is_valid_datetime14(original.ft)) return candidates;
+  for (const auto& program : programs) {
+    if (program.title != original.title || program.ft >= original.ft || program.to > original.ft) continue;
+    if (!original.event_id.empty() && program.event_id == original.event_id) continue;
+    if (!is_valid_datetime14(program.ft) || !is_valid_datetime14(program.to)) continue;
+    candidates.push_back(&program);
+  }
+  std::sort(candidates.begin(), candidates.end(), [](const auto* left, const auto* right) {
+    return left->ft > right->ft;
+  });
+  std::unordered_set<std::string> seen_events;
+  std::vector<const ProgramEventInfo*> distinct;
+  for (const auto* candidate : candidates) {
+    const std::string key = candidate->event_id.empty() ? candidate->ft : candidate->event_id;
+    if (seen_events.insert(key).second) distinct.push_back(candidate);
+  }
+  return distinct;
+}
+
+// The daily schedule for `yyyymmdd` covers broadcasts from 05:00 that day.
+std::string daily_schedule_start(const std::string& yyyymmdd) {
+  return yyyymmdd + "050000";
+}
+
+}  // namespace
+
+std::optional<ProgramEventInfo> select_previous_program(
+    const std::vector<ProgramEventInfo>& programs,
+    const ProgramEventInfo& original,
+    int previous_broadcasts) {
+  if (previous_broadcasts < 1) return std::nullopt;
+  const auto distinct = distinct_previous_programs(programs, original);
+  if (static_cast<int>(distinct.size()) < previous_broadcasts) return std::nullopt;
+  return *distinct[static_cast<std::size_t>(previous_broadcasts - 1)];
+}
+
+PreviousSearchResult find_previous_program_by_station_ft(
+    const std::string& station_id,
+    const std::string& ft,
+    int previous_broadcasts,
+    int max_timefree_days) {
+  PreviousSearchResult result;
+  result.searched_days = max_timefree_days;
+  if (station_id.empty() || !is_valid_datetime14(ft) || previous_broadcasts < 1
+      || max_timefree_days <= 0) return result;
+
+  const std::int64_t cutoff = static_cast<std::int64_t>(std::time(nullptr))
+      - static_cast<std::int64_t>(max_timefree_days) * kDaySeconds;
+  std::optional<ProgramEventInfo> original;
+  std::vector<ProgramEventInfo> programs;
+
+  // Returns true when the Nth broadcast is decided (found or out of range).
+  const auto decide = [&]() {
+    const auto distinct = distinct_previous_programs(programs, *original);
+    result.found_count = static_cast<int>(std::count_if(distinct.begin(), distinct.end(), [&](const auto* program) {
+      return to_unixtime_jst(program->ft) >= cutoff;
+    }));
+    if (static_cast<int>(distinct.size()) < previous_broadcasts) return false;
+    ProgramEventInfo selected = *distinct[static_cast<std::size_t>(previous_broadcasts - 1)];
+    if (to_unixtime_jst(selected.ft) < cutoff) {
+      result.status = PreviousSearchStatus::out_of_range;
+      return true;
+    }
+    fill_program_image_from_event_page(selected);
+    result.status = PreviousSearchStatus::found;
+    result.program = std::move(selected);
+    return true;
+  };
+
+  std::string next_daily_date;
+  auto weekly = fetch_weekly_programs(station_id);
+  if (weekly.ok()) {
+    for (const auto& program : weekly.programs) {
+      if (program.ft == ft) {
+        original = program;
+        break;
+      }
+    }
+    if (original) {
+      merge_programs(programs, std::move(weekly.programs));
+      if (decide()) return result;
+      // Continue with the weekly schedule's oldest day: its daily schedule is fetched
+      // as well and merged, so a weekly schedule that starts mid-day leaves no gap.
+      const auto earliest = std::min_element(
+          programs.begin(), programs.end(),
+          [](const ProgramEventInfo& left, const ProgramEventInfo& right) { return left.ft < right.ft; });
+      next_daily_date = earliest->ft.substr(0, 8);
+    }
+  }
+
+  if (!original) {
+    // The original is in the daily schedule of its date or, before 05:00, of the day before.
+    const std::string start_date = ft.substr(0, 8);
+    std::vector<std::pair<std::string, ScheduleFetchResult>> failed;
+    for (const auto& date : {start_date, shift_date8(start_date, -1)}) {
+      auto daily = fetch_daily_programs(station_id, date);
+      if (!daily.ok()) {
+        failed.emplace_back(date, std::move(daily));
+        continue;
+      }
+      for (const auto& program : daily.programs) {
+        if (program.ft == ft) original = program;
+      }
+      merge_programs(programs, std::move(daily.programs));
+    }
+    // A missing schedule is harmless when it cannot change the count: all of its
+    // broadcasts start after the original, or it ends before the Nth earlier broadcast
+    // already found (nothing in it can rank between that broadcast and the original).
+    ScheduleFailures failures(station_id);
+    if (!original) {
+      for (const auto& entry : failed) failures.accept(entry.second);
+      failures.throw_if_any();
+      fail("Original broadcast not found in the Radiko schedule: " + station_id + " " + ft);
+    }
+    const auto distinct = distinct_previous_programs(programs, *original);
+    const ProgramEventInfo* nth = static_cast<int>(distinct.size()) >= previous_broadcasts
+        ? distinct[static_cast<std::size_t>(previous_broadcasts - 1)] : nullptr;
+    for (const auto& [date, daily] : failed) {
+      const bool after_original = daily_schedule_start(date) >= original->ft;
+      const bool before_nth = nth && daily_schedule_start(shift_date8(date, 1)) <= nth->ft;
+      if (!after_original && !before_nth) failures.accept(daily);
+    }
+    failures.throw_if_any();
+    if (decide()) return result;
+    next_daily_date = shift_date8(start_date, -2);
+  }
+
+  for (std::string date = next_daily_date; !date.empty(); date = shift_date8(date, -1)) {
+    const std::string next_date = shift_date8(date, 1);
+    if (to_unixtime_jst(daily_schedule_start(next_date)) < cutoff) break;
+    auto daily = fetch_daily_programs(station_id, date);
+    ScheduleFailures failures(station_id);
+    if (!failures.accept(daily)) failures.throw_if_any();
+    merge_programs(programs, std::move(daily.programs));
+    if (decide()) return result;
+  }
+  result.status = PreviousSearchStatus::not_enough;
+  return result;
+}
+
 std::optional<ProgramEventInfo> find_nearest_weekly_program_info(
     const std::string& station_id,
     const std::string& title) {
@@ -161,8 +310,61 @@ std::optional<ProgramEventInfo> find_program_weeks_before(
     programs.insert(programs.end(), daily.programs.begin(), daily.programs.end());
   }
 
+  // The nearest candidate is reliable only if every schedule was read: a missing day
+  // could hold a closer broadcast (e.g. a daily programme on the expected day).
+  failures.throw_if_any();
   auto selected = select_program_weeks_before(programs, title, latest_ft, weeks_back);
-  if (!selected) failures.throw_if_any();
+  if (selected) fill_program_image_from_event_page(*selected);
+  return selected;
+}
+
+std::optional<ProgramEventInfo> select_program_days_before(
+    const std::vector<ProgramEventInfo>& programs,
+    const std::string& title,
+    const std::string& latest_ft,
+    int days_back) {
+  if (title.empty() || !is_valid_datetime14(latest_ft)
+      || days_back < 1) return std::nullopt;
+  const std::string target_date = shift_date8(latest_ft.substr(0, 8), -days_back);
+  const std::int64_t expected_time = to_unixtime_jst(latest_ft)
+      - static_cast<std::int64_t>(days_back) * kDaySeconds;
+
+  const ProgramEventInfo* best = nullptr;
+  std::int64_t best_distance = std::numeric_limits<std::int64_t>::max();
+  for (const auto& program : programs) {
+    if (program.title != title || program.ft.substr(0, 8) != target_date) continue;
+    const std::int64_t start_time = to_unixtime_jst(program.ft);
+    const std::int64_t end_time = to_unixtime_jst(program.to);
+    if (start_time < 0 || end_time <= start_time || program.to > latest_ft) continue;
+    const std::int64_t distance = std::llabs(start_time - expected_time);
+    if (!best || distance < best_distance || (distance == best_distance && program.ft < best->ft)) {
+      best = &program;
+      best_distance = distance;
+    }
+  }
+  if (!best) return std::nullopt;
+  return *best;
+}
+
+std::optional<ProgramEventInfo> find_program_days_before(
+    const std::string& station_id,
+    const std::string& title,
+    const std::string& latest_ft,
+    int days_back) {
+  if (station_id.empty() || !is_valid_datetime14(latest_ft)
+      || days_back < 1) return std::nullopt;
+  const std::string target_date = shift_date8(latest_ft.substr(0, 8), -days_back);
+  ScheduleFailures failures(station_id);
+  std::vector<ProgramEventInfo> programs;
+  // A broadcast before 05:00 belongs to the previous programme day.
+  for (const auto& date : {target_date, shift_date8(target_date, -1)}) {
+    auto daily = fetch_daily_programs(station_id, date);
+    if (!failures.accept(daily)) continue;
+    programs.insert(programs.end(), daily.programs.begin(), daily.programs.end());
+  }
+  // As for weeks: a missing schedule could hold the broadcast on the target date.
+  failures.throw_if_any();
+  auto selected = select_program_days_before(programs, title, latest_ft, days_back);
   if (selected) fill_program_image_from_event_page(*selected);
   return selected;
 }

@@ -16,12 +16,15 @@ namespace {
 
 std::pair<std::string, std::vector<ProgramEventInfo>> resolve_programs_for_list(
     const CommandOptions& options) {
-  if (!options.date.empty()) {
-    if (!is_valid_date8(options.date)) fail("Date must be in YYYYMMDD format.");
-    return {options.date, list_programs_by_station_date(options.station_id, options.date)};
-  }
-
   const std::string today = current_yyyymmdd_jst();
+  const int offset_days = options.days_back + options.weeks_back * 7;
+  if (!options.date.empty() || offset_days != 0) {
+    const std::string base_date = options.date.empty() ? today : options.date;
+    if (!is_valid_date8(base_date)) fail("Date must be in YYYYMMDD format.");
+    const std::string date = shift_date8(base_date, -offset_days);
+    if (date.empty()) fail("Relative date is invalid.");
+    return {date, list_programs_by_station_date(options.station_id, date)};
+  }
   const std::vector<std::string> candidates = {
       today,
       shift_date8(today, -1),

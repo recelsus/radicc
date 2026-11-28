@@ -57,6 +57,7 @@ radicc::RecordRequest request;
 request.station_id = "JORF";            // or request.url = "https://radiko.jp/#!/ts/JORF/20260322003000"
 request.ft = "20260322003000";
 request.output_dir = "/srv/recordings";
+// request.previous_broadcasts = 2;   // optional: the 2nd earlier same-title broadcast (1-30)
 request.credentials = radicc::RadikoCredentials{user, pass};  // optional
 request.log = [](radicc::LogLevel level, const std::string& message) { /* ... */ };
 
@@ -64,7 +65,9 @@ radicc::RecordResult result = radicc::record(request);  // or radicc::resolve(re
 ```
 
 - `record()` records the broadcast; `resolve()` returns the same metadata and destination without recording. Both throw `radicc::RadiccError` on failure.
+- `resolve()` reads only the public schedule and does not log in (credentials are ignored). Without a login the account's range is unknown, so 30 days is only a search limit: a successful `resolve()` does not mean the account can record the broadcast. `record()` logs in and enforces the account's actual 7- or 30-day range.
 - The broadcast is always looked up in Radiko's programme schedule, which supplies the end time and default metadata. `title`, `artist` and `image_url` in the request override the schedule values for the file name and tags.
+- `previous_broadcasts = N` (1 to `radicc::kMaxPreviousBroadcasts`, i.e. 30) finds the Nth preceding distinct broadcast with the same station and exact schedule title, for either `station_id`/`ft` or `url`. A changed title cannot be identified automatically.
 - The library does not read environment variables or `.conf` files; pass the output directory and credentials in the request. Credentials reach `curl` through stdin and never appear in the process list.
 - Progress messages go to the `log` callback (synchronously, on the calling thread), or to stderr when it is not set.
 - Recordings are written to a temporary `.radicc-*.m4a.part` file beside the destination and moved into place when complete.
@@ -105,7 +108,9 @@ img:
 
 The programme is discovered by `name + station` in the weekly schedule, using the nearest completed broadcast. URL mode does not read programme files.
 
-Use `-1w`, `-2w`, `-3w`, or `-4w` with `rec` or `fetch` and a programme `name` or `id` to select an earlier weekly broadcast. The offset is measured from the latest completed broadcast, not from today. Radicc checks the expected date and adjacent programme dates and accepts the closest matching title within one day of the expected start. A missing week is an error. A broadcast outside the available timefree range is reported separately. These flags cannot be combined with `--url`.
+Use `-Nd` (1–30 days) or `-Nw` (1–4 weeks) with `rec` or `fetch` and a programme `name` or `id` to select an earlier broadcast. The offset is measured from the latest completed broadcast, not from today. Day offsets select a matching title on the target calendar date; week offsets accept the closest matching title within one day of the expected start. A missing broadcast is an error. A broadcast outside the available timefree range is reported separately. Relative offsets cannot be combined with `--url` or with each other. They select the broadcast and do not change `date_offset`, which affects only the generated filename.
+
+With `--url`, use `-N` (`-1` to `-30`) to select the Nth previous distinct broadcast at the same station with the same schedule title. Radicc reads the station's weekly schedule in one request first. If it cannot find enough broadcasts there, it checks older daily schedules within the available timefree range. N is at most 30. Schedule requests are bounded by the range, not by N: after the weekly schedule, at most one daily schedule per day of the range (up to 30) is read, without skipping days, so that irregular or special broadcasts are counted. A daily schedule that cannot be fetched is an error unless it cannot affect the count; it is never skipped silently. The broadcast must still be within the account's 7- or 30-day range when recording. If N broadcasts are not found, the error states how many were found in the range searched. The event ID distinguishes split segments of one broadcast; it is not a stable programme ID. `-N` cannot be combined with `-Nd` or `-Nw`.
 
 ## Output Path Priority
 
@@ -131,19 +136,24 @@ Record a programme from a `.conf` file or a Radiko timeshift URL.
 
 ```bash
 ./radicc rec -i my-program
+./radicc rec -i my-program -1d
 ./radicc rec -i my-program -1w
 ./radicc rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000'
+./radicc rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000' -1
+./radicc rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000' -2
 ./radicc rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000' --date-offset 1
 ```
 
 ### `fetch`
 
-Resolve program info without recording. This is the old `--fetch` behavior.
+Resolve program info without recording. It reads only the public schedule and does not log in to Radiko. Its 30-day limit is a search limit; whether your account can still record the broadcast (7 or 30 days) is checked by `rec`. JSON output includes `recording_availability_checked: false` for `fetch` and `true` after a successful `rec`.
 
 ```bash
 ./radicc fetch -i my-program
+./radicc fetch -i my-program -2d
 ./radicc fetch -t 'Program Title' -2w
 ./radicc fetch --url 'https://radiko.jp/#!/ts/FMO/20250920140000'
+./radicc fetch --url 'https://radiko.jp/#!/ts/FMO/20250920140000' -1
 ./radicc fetch --url 'https://radiko.jp/#!/ts/FMO/20250920140000' --json
 ```
 
@@ -154,10 +164,12 @@ List one day of programs for a station.
 ```bash
 ./radicc list --station-id JORF
 ./radicc list --station-id JORF --date 20260327
+./radicc list --station-id JORF --date 20260327 -1w
 ./radicc list --station-id JORF --date 20260327 --json
 ```
 
 - If `--date` is omitted, `radicc` tries the current JST date first, then the previous day, then the next day
+- With `-Nd` or `-Nw`, the date is shifted back from `--date`, or from today's JST date when `--date` is absent
 - Normal output prints a formatted list
 - `--json` prints an array suitable for tools like `fzf`
 - Each item includes a timefree URL in the form `https://radiko.jp/#!/ts/{station_id}/{ft}`
@@ -169,17 +181,19 @@ List one day of programs for a station.
 - `-t, --target <name>`: select by the `.conf` `name` field
 - `-i, --id <id>`: select by the `.conf` `id` field
 - `-u, --url <url>`: one-off URL mode
+- `-N`: with `--url`, select the Nth previous same-title broadcast
 - Choose exactly one of `-t`, `-i` and `--url`
 - `-o, --output <dir>`: output directory
 - `-f, --filename <name>`: output filename
 - `--date-offset <days>`: shift the filename date backward
-- `-1w` ... `-4w`: select the broadcast 1–4 weeks before the latest completed broadcast
+- `-Nd` (1–30 days), `-Nw` (1–4 weeks): select a broadcast before the latest completed broadcast
 - `--json`: print resolved result as JSON
 
 ### `list`
 
 - `--station-id <id>`: station id
-- `--date <YYYYMMDD>`: target date, max one day
+- `--date <YYYYMMDD>`: base date in JST
+- `-Nd` (1–30 days), `-Nw` (1–4 weeks): list a date before `--date` or today in JST
 - `--json`: print raw JSON array
 
 Global options: `-h, --help` and `-v, --version`.

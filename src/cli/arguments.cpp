@@ -1,8 +1,13 @@
 #include "cli/arguments.h"
 
+#include "core/radiko_programs.h"
 #include "utils/error.h"
 
+#include <radicc/record.h>
+
+#include <algorithm>
 #include <charconv>
+#include <cctype>
 #include <cstdlib>
 #include <iostream>
 #include <system_error>
@@ -21,8 +26,12 @@ void show_usage(const std::string& program_name, const std::string& command) {
         << "  -t, --target <name>       Select by the name in a programme .conf file\n"
         << "  -i, --id <id>             Select by the id in a programme .conf file\n"
         << "  -u, --url <url>           Use a Radiko timeshift URL; no .conf is read\n"
-        << "      -1w, -2w, -3w, -4w  Select weeks before the latest completed episode\n"
-        << "                             (with -t or -i only)\n"
+        << "      -N                    With --url, select the Nth (1-30) previous broadcast\n"
+        << "                            with the same title\n"
+        << "      -Nd                   With -t or -i, select N days (1-30) before the\n"
+        << "                            latest completed episode\n"
+        << "      -Nw                   With -t or -i, select N weeks (1-4) before the\n"
+        << "                            latest completed episode\n"
         << "\nOutput:\n"
         << "  -o, --output <dir>        Output directory; overrides RADICC_DIR\n"
         << "  -f, --filename <name>    Set filename; .m4a is added if omitted\n"
@@ -43,6 +52,9 @@ void show_usage(const std::string& program_name, const std::string& command) {
         << "  The application does not read env or .env files.\n"
         << "\nExamples:\n"
         << "  " << program_name << " " << command << " -i my-program\n"
+        << "  " << program_name << " " << command << " -i my-program -1d\n"
+        << "  " << program_name << " " << command
+        << " -u 'https://radiko.jp/#!/ts/JORF/20260322003000' -2\n"
         << "  " << program_name << " " << command << " -t 'Program Title' -1w\n"
         << "  " << program_name << " " << command
         << " -u 'https://radiko.jp/#!/ts/JORF/20260322003000'"
@@ -57,12 +69,15 @@ void show_usage(const std::string& program_name, const std::string& command) {
         << "\nOptions:\n"
         << "      --station-id <id>     Radiko station ID (required)\n"
         << "      --date <YYYYMMDD>     Schedule date in JST (default: today)\n"
+        << "      -Nd                   List N days (1-30) before --date or today (JST)\n"
+        << "      -Nw                   List N weeks (1-4) before --date or today (JST)\n"
         << "      --json                Print a JSON array on stdout\n"
         << "  -h, --help                Show this help\n"
-        << "\nWithout --date, adjacent dates are tried if today's schedule is empty.\n"
+        << "\nRelative offsets use --date as their base, or today when --date is absent.\n"
+        << "Without either, adjacent dates are tried if today is empty.\n"
         << "\nExamples:\n"
         << "  " << program_name << " list --station-id JORF\n"
-        << "  " << program_name << " list --station-id JORF --date 20260322 --json\n";
+        << "  " << program_name << " list --station-id JORF --date 20260322 -1w --json\n";
     return;
   }
 
@@ -139,10 +154,35 @@ void parse_arguments(
       }
       options.date_offset = offset;
       options.date_offset_set = true;
-    } else if (arg == "-1w" || arg == "-2w" || arg == "-3w" || arg == "-4w") {
+    } else if (arg.size() >= 3 && arg[0] == '-' && std::isdigit(static_cast<unsigned char>(arg[1]))
+        && (arg.back() == 'd' || arg.back() == 'w')) {
+      const std::string value = arg.substr(1, arg.size() - 2);
+      int amount = 0;
+      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), amount);
+      const int maximum = arg.back() == 'd' ? kMaxDaysBack : kMaxWeeksBack;
+      if (error != std::errc{} || end != value.data() + value.size()
+          || amount < 1 || amount > maximum) {
+        fail("Relative offset must be -1d through -30d or -1w through -4w: " + arg);
+      }
+      if (options.previous_broadcasts != 0 || options.days_back != 0 || options.weeks_back != 0) {
+        fail("Only one relative offset can be used.");
+      }
+      if (arg.back() == 'd') options.days_back = amount;
+      else options.weeks_back = amount;
+    } else if (arg.size() >= 2 && arg.front() == '-'
+        && std::all_of(arg.begin() + 1, arg.end(), [](unsigned char c) { return std::isdigit(c); })) {
       require_command(!is_list);
-      if (options.weeks_back != 0) fail("Only one week offset can be used.");
-      options.weeks_back = arg[1] - '0';
+      int amount = 0;
+      const auto [end, error] = std::from_chars(arg.data() + 1, arg.data() + arg.size(), amount);
+      if (error != std::errc{} || end != arg.data() + arg.size()
+          || amount < 1 || amount > kMaxPreviousBroadcasts) {
+        fail("Previous broadcast count must be -1 through -"
+            + std::to_string(kMaxPreviousBroadcasts) + ": " + arg);
+      }
+      if (options.previous_broadcasts != 0 || options.days_back != 0 || options.weeks_back != 0) {
+        fail("Only one relative offset can be used.");
+      }
+      options.previous_broadcasts = amount;
     } else {
       fail("Invalid argument: " + arg + ". Try --help for usage.");
     }

@@ -19,6 +19,8 @@ namespace radicc {
 namespace {
 
 constexpr std::int64_t kDaySeconds = 86400;
+// The longest timefree range of any plan; used when the account's range is unknown.
+constexpr int kLongestTimefreeDays = 30;
 
 // Holds an optional Radiko login and logs out when it goes out of scope,
 // including when resolution or recording throws.
@@ -51,6 +53,9 @@ BroadcastTarget parse_target(const RecordRequest& request) {
   const bool has_url = !request.url.empty();
   const bool has_station = !request.station_id.empty() || !request.ft.empty();
   if (has_url == has_station) fail("Specify either station_id and ft, or url.");
+  if (request.previous_broadcasts < 0 || request.previous_broadcasts > kMaxPreviousBroadcasts) {
+    fail("previous_broadcasts must be between 0 and " + std::to_string(kMaxPreviousBroadcasts) + ".");
+  }
 
   if (has_url) {
     const auto parsed = parse_radiko_url(request.url);
@@ -63,14 +68,27 @@ BroadcastTarget parse_target(const RecordRequest& request) {
   return {request.station_id, request.ft};
 }
 
-void validate_program_age(const std::string& ft, int max_timefree_days) {
+// The range a broadcast is checked against: the account's when recording, or only
+// the longest possible range when resolving without login.
+struct TimefreeRange {
+  int days = 0;
+  bool account = false;
+
+  std::string describe() const {
+    return account
+        ? "the available " + std::to_string(days) + "-day Radiko timefree range"
+        : "the " + std::to_string(days) + "-day search limit of resolve (fetch); whether the account "
+          "can still record it is checked when recording";
+  }
+};
+
+void validate_program_age(const std::string& ft, const TimefreeRange& range) {
   const std::int64_t now = std::time(nullptr);
   const std::int64_t start_time = to_unixtime_jst(ft);
   if (start_time < 0) fail("Invalid broadcast datetime.");
   if (start_time > now) fail("Program points to a future broadcast.");
-  if (now - start_time > static_cast<std::int64_t>(max_timefree_days) * kDaySeconds) {
-    fail("Broadcast is outside the available "
-        + std::to_string(max_timefree_days) + "-day Radiko timefree range.");
+  if (now - start_time > static_cast<std::int64_t>(range.days) * kDaySeconds) {
+    fail("Broadcast is outside " + range.describe() + ".");
   }
 }
 
@@ -91,10 +109,39 @@ std::optional<RadikoLoginSession> login_if_configured(const std::optional<Radiko
 
 // Looks the broadcast up in the schedule (always, so that the request is checked
 // against Radiko's own data) and applies the request's metadata overrides.
-RecordResult resolve_broadcast(const RecordRequest& request, const BroadcastTarget& target, int max_timefree_days) {
-  validate_program_age(target.ft, max_timefree_days);
-  const auto info = find_program_by_station_ft(target.station_id, target.ft);
-  if (!info) fail("Broadcast not found in the Radiko schedule: " + target.station_id + " " + target.ft);
+ProgramEventInfo find_previous_broadcast(
+    const RecordRequest& request, const BroadcastTarget& target, const TimefreeRange& range) {
+  const int count = request.previous_broadcasts;
+  auto search = find_previous_program_by_station_ft(target.station_id, target.ft, count, range.days);
+  switch (search.status) {
+    case PreviousSearchStatus::found:
+      return std::move(*search.program);
+    case PreviousSearchStatus::out_of_range:
+      fail("The broadcast " + std::to_string(count) + " before (-" + std::to_string(count)
+          + ") is outside " + range.describe() + ".");
+    case PreviousSearchStatus::not_enough:
+      break;
+  }
+  fail("Only " + std::to_string(search.found_count) + " earlier broadcast(s) with the same title were found in "
+      "the schedules of the last " + std::to_string(search.searched_days) + " days; -" + std::to_string(count)
+      + " was requested. Earlier broadcasts may have used another title.");
+}
+
+RecordResult resolve_broadcast(const RecordRequest& request, const BroadcastTarget& target, const TimefreeRange& range) {
+  validate_program_age(target.ft, range);
+  std::optional<ProgramEventInfo> info;
+  if (request.previous_broadcasts > 0) {
+    info = find_previous_broadcast(request, target, range);
+  } else {
+    info = find_program_by_station_ft(target.station_id, target.ft);
+    if (!info) fail("Broadcast not found in the Radiko schedule: " + target.station_id + " " + target.ft);
+  }
+  validate_program_age(info->ft, range);
+  // Timefree serves only completed broadcasts; one still on air cannot be recorded whole.
+  if (to_unixtime_jst(info->to) > static_cast<std::int64_t>(std::time(nullptr))) {
+    fail("Broadcast has not finished yet (" + target.station_id + " " + info->ft + ", ends at "
+        + time_hhmm(info->to) + " JST).");
+  }
 
   RecordResult result;
   result.station_id = target.station_id;
@@ -145,12 +192,19 @@ RecordResult run(const RecordRequest& request, bool record_audio) {
   // Fail before logging in or fetching schedules when the recording could not be saved.
   if (record_audio) ensure_output_directory_writable(request.output_dir);
 
-  const RadikoSession session(login_if_configured(request.credentials));
-  const int max_timefree_days = session.max_timefree_days();
-  log_info("Radiko timefree range: " + std::to_string(max_timefree_days) + " days ("
-      + (session.has_account_range() ? "account" : "default") + ")");
+  // Only recording needs a login; resolving reads the public schedule, so it skips the
+  // login and accepts anything within the longest range (record() checks the account's).
+  const RadikoSession session(record_audio ? login_if_configured(request.credentials) : std::nullopt);
+  const TimefreeRange range{record_audio ? session.max_timefree_days() : kLongestTimefreeDays, record_audio};
+  if (record_audio) {
+    log_info("Radiko timefree range: " + std::to_string(range.days) + " days ("
+        + (session.has_account_range() ? "account" : "default") + ")");
+  } else {
+    log_info("Resolving from the Radiko schedule without login (search limit: "
+        + std::to_string(range.days) + " days; recording availability is not checked).");
+  }
 
-  RecordResult result = resolve_broadcast(request, target, max_timefree_days);
+  RecordResult result = resolve_broadcast(request, target, range);
   log_info("Resolved broadcast: station=" + result.station_id
       + ", duration_minutes=" + std::to_string(result.duration_minutes));
   const OutputPaths paths = resolve_output_paths(

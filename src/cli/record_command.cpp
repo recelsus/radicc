@@ -36,7 +36,8 @@ std::string build_record_result_json(const CommandOptions& options, const Record
        << "\"pfm\":\"" << json_escape(result.artist) << "\","
        << "\"image_url\":\"" << json_escape(result.image_url) << "\","
        << "\"date\":\"" << json_escape(result.ft.substr(0, 8)) << "\","
-       << "\"fetch_only\":" << (options.fetch_only ? "true" : "false")
+       << "\"fetch_only\":" << (options.fetch_only ? "true" : "false") << ','
+       << "\"recording_availability_checked\":" << (options.fetch_only ? "false" : "true")
        << '}';
   return json.str();
 }
@@ -64,8 +65,13 @@ int run_record_command(const CommandOptions& options) {
   if (!result.subdirectory.empty()) std::cout << "dir: " << result.subdirectory << "\n";
   std::cout << "Directory: " << result.directory << "\n\n";
   if (!result.image_url.empty()) std::cout << "(image url)   " << result.image_url << "\n";
-  std::cout << (options.fetch_only ? "Fetch completed; recording was skipped.\n"
-                                   : "Recording completed successfully.\n");
+  if (options.fetch_only) {
+    std::cout << "Fetch completed; recording was skipped.\n"
+              << "Note: fetch reads the public schedule without login. Whether your account can\n"
+              << "still record this broadcast (7 or 30 days) is checked by rec.\n";
+  } else {
+    std::cout << "Recording completed successfully.\n";
+  }
   return 0;
 }
 

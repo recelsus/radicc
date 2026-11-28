@@ -57,6 +57,7 @@ radicc::RecordRequest request;
 request.station_id = "JORF";            // または request.url = "https://radiko.jp/#!/ts/JORF/20260322003000"
 request.ft = "20260322003000";
 request.output_dir = "/srv/recordings";
+// request.previous_broadcasts = 2;   // 任意: 同じタイトルの 2 回前の放送（1〜30）
 request.credentials = radicc::RadikoCredentials{user, pass};  // 任意
 request.log = [](radicc::LogLevel level, const std::string& message) { /* ... */ };
 
@@ -64,7 +65,9 @@ radicc::RecordResult result = radicc::record(request);  // または radicc::res
 ```
 
 - `record()` は録音し、`resolve()` は録音せずに同じメタデータと保存先を返します。失敗時はどちらも `radicc::RadiccError` を投げます。
+- `resolve()` は公開されている番組表だけを読み、ログインしません（認証情報は使いません）。ログインしないとアカウントの範囲は分からないため、30 日はあくまで検索の上限です。`resolve()` が成功しても、そのアカウントで録音できるとは限りません。`record()` はログインして、アカウントの実際の範囲（7 日または 30 日）で確認します。
 - 番組は必ず Radiko の番組表で確認し、終了時刻と既定のメタデータを取得します。リクエストの `title`、`artist`、`image_url` を指定すると、ファイル名とタグにはその値を使います。
+- `previous_broadcasts = N`（1〜`radicc::kMaxPreviousBroadcasts`、つまり 30）を指定すると、同じ局・同じ番組表タイトルの N 回前の別放送回を探します。`station_id`／`ft` と `url` のどちらの指定でも使えます。タイトルが変わった回は自動では同一番組と判定できません。
 - ライブラリは環境変数や `.conf` を読みません。保存先と認証情報はリクエストで渡します。認証情報は stdin 経由で `curl` に渡すため、プロセス一覧には出ません。
 - 進行状況は `log` コールバックに（呼び出したスレッドで同期的に）渡されます。未設定なら stderr に出力します。
 - 録音は保存先と同じディレクトリの一時ファイル `.radicc-*.m4a.part` に書き、完了後に正式な名前へ移動します。
@@ -105,7 +108,9 @@ img:
 
 検索では `name + station` を使い、週次番組表から終了済みの直近回を特定します。URL モードでは番組設定ファイルを読みません。
 
-`rec` または `fetch` で `-t`／`-i` と `-1w`、`-2w`、`-3w`、`-4w` を組み合わせると、直近の終了済み放送を基準に 1～4 週間前の回を選べます。今日ではなく直近回から数えます。予定時刻の前後 1 日にある同名番組のうち、時刻が最も近い回を選びます。該当週が見つからない場合と、取得可能期間の範囲外の場合は区別してエラーにします。`--url` とは併用できません。
+`rec` または `fetch` で `-t`／`-i` と `-Nd`（1～30 日前）または `-Nw`（1～4 週間前）を組み合わせると、直近の終了済み放送を基準に過去の回を選べます。今日ではなく直近回から数えます。日単位では対象の暦日に放送された同名番組、週単位では予定時刻の前後 1 日にある同名番組のうち時刻が最も近い回を選びます。該当回が見つからない場合と取得可能期間外は区別してエラーにします。相対指定は `--url` や他の相対指定と併用できません。`date_offset` とは独立しており、録音対象を変更します。
+
+`--url` では `-N`（`-1`〜`-30`）を付けると、同じ局・同じ番組表タイトルの N 回前の別放送回を探します。まず局の週次番組表を1回取得し、件数が足りない場合のみ取得可能期間内の古い日別番組表を調べます。指定できるのは 30 回前までです。番組表のリクエスト数を決めるのは N ではなく期間で、週次番組表の後は、期間内（最大 30 日分）の日別番組表を 1 日 1 回ずつ読みます。不定期の放送や臨時の放送も数えるため、日付を飛ばしません。取得できなかった日別番組表は、回数に影響しないと判断できる場合を除いてエラーにし、黙って飛ばすことはしません。録音時は、契約プランの 7 日または 30 日の範囲に収まらない回は録音できません。N 件見つからなかった場合は、検索した期間内に何件見つかったかを表示します。番組表のイベントIDは分割された同一回を区別するために使い、番組固定IDとしては扱いません。`-N` は `-Nd`／`-Nw` と併用できません。
 
 ## Output Path Priority
 
@@ -125,19 +130,24 @@ CLI では最初の Ctrl-C で取り消しを要求し、通信や録音を止�
 
 ```bash
 ./radicc rec -i my-program # .conf に設定したもの
+./radicc rec -i my-program -1d # 直近回の1日前
 ./radicc rec -i my-program -1w # 直近回の1週間前
 ./radicc rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000' # URLから直接
+./radicc rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000' -1 # URLの前回分
+./radicc rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000' -2 # URLの2回前
 ./radicc rec --url 'https://radiko.jp/#!/ts/FMO/20250920140000' --date-offset 1 # URLから直接取得と日付補正
 ```
 
 ### `fetch`
 
-録音せず、番組情報だけ解決します。
+録音せず、番組情報だけ解決します。公開されている番組表だけを読むため、Radiko にはログインしません。30 日は検索の上限で、そのアカウントでまだ録音できるか（7 日または 30 日）は `rec` で確認されます。JSON 出力の `recording_availability_checked` は `fetch` では `false`、成功した `rec` では `true` です。
 
 ```bash
 ./radicc fetch -i my-program
+./radicc fetch -i my-program -2d
 ./radicc fetch -t 'Program Title' -2w
 ./radicc fetch --url 'https://radiko.jp/#!/ts/FMO/20250920140000'
+./radicc fetch --url 'https://radiko.jp/#!/ts/FMO/20250920140000' -1
 ./radicc fetch --url 'https://radiko.jp/#!/ts/FMO/20250920140000' --json
 ```
 
@@ -148,10 +158,12 @@ CLI では最初の Ctrl-C で取り消しを要求し、通信や録音を止�
 ```bash
 ./radicc list --station-id JORF
 ./radicc list --station-id JORF --date 20260327
+./radicc list --station-id JORF --date 20260327 -1w
 ./radicc list --station-id JORF --date 20260327 --json
 ```
 
 - `--date` 省略時は実行時の JST 当日、前日、翌日の順に試します
+- `-Nd`／`-Nw` を指定した場合は、`--date` の指定日、未指定なら JST の当日を基準に過去の日付を表示します
 - 通常出力は整形リスト
 - `--json` は `fzf` などに渡しやすい配列 JSON
 - 各要素には `https://radiko.jp/#!/ts/{station_id}/{ft}` 形式のURLを作成しています
@@ -163,17 +175,19 @@ CLI では最初の Ctrl-C で取り消しを要求し、通信や録音を止�
 - `-t, --target <name>`: `.conf` の `name` で指定
 - `-i, --id <id>`: `.conf` の `id` で指定
 - `-u, --url <url>`: URLモード（番組設定ファイル非参照）
+- `-N`: `--url` の同名番組の N 回前の放送回を指定
 - `-t`、`-i`、`--url` のいずれか 1 つだけを指定します
 - `-o, --output <dir>`: 保存先ディレクトリ
 - `-f, --filename <name>`: 出力ファイル名
 - `--date-offset <days>`: ファイル名の日付を過去側へ補正
-- `-1w` ～ `-4w`: 直近の終了済み放送から 1～4 週間前の回を指定
+- `-Nd`（1～30 日前）、`-Nw`（1～4 週間前）: 直近の終了済み放送から過去の回を指定
 - `--json`: 解決結果を JSON 出力
 
 ### `list`
 
 - `--station-id <id>`: 局ID
-- `--date <YYYYMMDD>`: 対象日付
+- `--date <YYYYMMDD>`: 基準日
+- `-Nd`（1～30 日前）、`-Nw`（1～4 週間前）: 基準日、未指定なら JST の当日から過去の日付を指定
 - `--json`: JSON 配列で出力
 
 共通オプション: `-h, --help` と `-v, --version`。

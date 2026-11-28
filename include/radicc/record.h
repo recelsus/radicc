@@ -12,6 +12,9 @@ struct RadikoCredentials {
   std::string pass;
 };
 
+// The most broadcasts RecordRequest::previous_broadcasts may go back.
+constexpr int kMaxPreviousBroadcasts = 30;
+
 // One completed Radiko timefree broadcast to record or resolve.
 //
 // The broadcast is always looked up in Radiko's programme schedule, which supplies the
@@ -23,6 +26,9 @@ struct RecordRequest {
   std::string station_id;
   std::string ft;  // start time, YYYYMMDDHHMMSS in JST
   std::string url;
+  // When 1..kMaxPreviousBroadcasts, target the Nth earlier broadcast with the same
+  // schedule title on the same station instead (counted from the broadcast above).
+  int previous_broadcasts = 0;
 
   // Metadata overrides. Empty values use the schedule's title, performer and image.
   // The title also names generated files; artist and title become the m4a tags.
@@ -67,7 +73,9 @@ struct RecordResult {
 RecordResult record(const RecordRequest& request);
 
 // Resolves the broadcast and the destination without recording or touching the
-// output directory. Throws RadiccError on failure.
+// output directory. It reads only the public schedule and does not log in, so
+// credentials are ignored and the broadcast is checked against the longest (30-day)
+// range; record() enforces the account's actual range. Throws RadiccError on failure.
 RecordResult resolve(const RecordRequest& request);
 
 }  // namespace radicc

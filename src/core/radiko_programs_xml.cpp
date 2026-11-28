@@ -7,6 +7,8 @@
 #include <cctype>
 #include <optional>
 #include <regex>
+#include <unordered_map>
+#include <utility>
 
 namespace radicc {
 namespace {
@@ -41,7 +43,13 @@ std::string find_element_text(const std::string& body, const std::string& name) 
   return decode_xml_entities(body.substr(content_start, value_end - content_start));
 }
 
+ScheduleFetcher& schedule_fetcher() {
+  static ScheduleFetcher fetcher;
+  return fetcher;
+}
+
 ScheduleFetchResult fetch_programs(const std::string& url) {
+  if (schedule_fetcher()) return schedule_fetcher()(url);
   const auto response = curl_get(url);
   ScheduleFetchResult result;
   switch (response.status) {
@@ -83,6 +91,7 @@ std::vector<ProgramEventInfo> parse_programs_from_xml(const std::string& xml) {
 
     const std::string body = xml.substr(open_end + 1, close_start - open_end - 1);
     ProgramEventInfo info;
+    info.event_id = *id;
     info.event_url = std::string("https://radiko.jp/mobile/events/") + *id;
     info.ft = *ft;
     info.to = *to;
@@ -103,6 +112,27 @@ ScheduleFetchResult fetch_daily_programs(const std::string& station_id, const st
 ScheduleFetchResult fetch_weekly_programs(const std::string& station_id) {
   if (station_id.empty()) return {};
   return fetch_programs("https://radiko.jp/v3/program/station/weekly/" + station_id + ".xml");
+}
+
+void set_schedule_fetcher_for_testing(ScheduleFetcher fetcher) {
+  schedule_fetcher() = std::move(fetcher);
+}
+
+void merge_programs(std::vector<ProgramEventInfo>& programs, std::vector<ProgramEventInfo> incoming) {
+  std::unordered_map<std::string, std::size_t> index;
+  for (std::size_t i = 0; i < programs.size(); ++i) index.emplace(programs[i].event_id + "|" + programs[i].ft, i);
+  for (auto& program : incoming) {
+    const auto [position, inserted] = index.emplace(program.event_id + "|" + program.ft, programs.size());
+    if (inserted) {
+      programs.push_back(std::move(program));
+      continue;
+    }
+    ProgramEventInfo& kept = programs[position->second];
+    if (kept.to.empty()) kept.to = program.to;
+    if (kept.title.empty()) kept.title = program.title;
+    if (kept.pfm.empty()) kept.pfm = program.pfm;
+    if (kept.image_url.empty()) kept.image_url = program.image_url;
+  }
 }
 
 void fill_program_image_from_event_page(ProgramEventInfo& info) {

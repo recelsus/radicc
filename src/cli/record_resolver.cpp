@@ -22,8 +22,18 @@ void validate_selection(const CommandOptions& options) {
   const int selectors = !options.target.empty() + !options.id.empty() + !options.url.empty();
   if (selectors > 1) fail("Use only one of -t <name>, -i <id>, or --url.");
   if (selectors == 0) fail("Provide -t <name>, -i <id>, or --url.");
-  if (options.weeks_back != 0 && (!is_valid_weeks_back(options.weeks_back) || !options.url.empty())) {
-    fail("Week offsets must be -1w through -4w with -t or -i.");
+  if (options.previous_broadcasts < 0 || (options.previous_broadcasts > 0 && options.url.empty())) {
+    fail("-N requires --url and a positive count.");
+  }
+  if ((options.weeks_back != 0 || options.days_back != 0) && !options.url.empty()) {
+    fail("Relative offsets require -t or -i, not --url.");
+  }
+  if (options.weeks_back != 0 && !is_valid_weeks_back(options.weeks_back)) {
+    fail("Week offsets must be -1w through -4w.");
+  }
+  if (options.days_back < 0 || options.days_back > kMaxDaysBack
+      || (options.days_back != 0 && options.weeks_back != 0)) {
+    fail("Day offsets must be -1d through -30d, and only one offset may be used.");
   }
 }
 
@@ -40,11 +50,26 @@ void apply_program_config(const CommandOptions& options, RecordRequest& request)
     fail("Broadcast is outside the available " + std::to_string(kLongestTimefreeDays)
         + "-day Radiko timefree range.");
   }
-  const auto info = options.weeks_back == 0 ? latest : find_program_weeks_before(
-      config.station, title, latest->ft, options.weeks_back);
+  if (options.days_back > 0) {
+    const std::string target_date = shift_date8(latest->ft.substr(0, 8), -options.days_back);
+    const std::int64_t newest_possible_time = to_unixtime_jst(target_date + "235959");
+    const std::int64_t cutoff = static_cast<std::int64_t>(std::time(nullptr))
+        - static_cast<std::int64_t>(kLongestTimefreeDays) * kDaySeconds;
+    if (newest_possible_time >= 0 && newest_possible_time < cutoff) {
+      fail("Broadcast is outside the available " + std::to_string(kLongestTimefreeDays)
+          + "-day Radiko timefree range.");
+    }
+  }
+  const auto info = options.weeks_back > 0
+      ? find_program_weeks_before(config.station, title, latest->ft, options.weeks_back)
+      : options.days_back > 0
+          ? find_program_days_before(config.station, title, latest->ft, options.days_back)
+          : latest;
   if (!info) {
-    fail("Broadcast not found " + std::to_string(options.weeks_back)
-        + " week(s) before the latest completed broadcast.");
+    const std::string offset = options.weeks_back > 0
+        ? std::to_string(options.weeks_back) + " week(s)"
+        : std::to_string(options.days_back) + " day(s)";
+    fail("Broadcast not found " + offset + " before the latest completed broadcast.");
   }
 
   request.station_id = config.station;
@@ -83,10 +108,12 @@ RecordRequest build_record_request(const CommandOptions& options) {
   request.output_dir = options.output.empty() ? default_output_directory() : options.output;
   request.filename = options.filename;
   request.date_offset = options.date_offset;
-  request.credentials = read_radiko_credentials();
+  // Only recording logs in; resolve() (fetch) reads the public schedule.
+  if (!options.fetch_only) request.credentials = read_radiko_credentials();
 
   if (!options.url.empty()) {
     request.url = options.url;
+    request.previous_broadcasts = options.previous_broadcasts;
     return request;
   }
   // Check before the schedule lookups below; the library checks again before login.
