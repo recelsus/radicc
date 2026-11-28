@@ -4,6 +4,7 @@
 #include "cli/program_config.h"
 #include "core/output_path.h"
 #include "core/radiko_programs.h"
+#include "core/timefree.h"
 #include "utils/date.h"
 #include "utils/error.h"
 #include "utils/text.h"
@@ -15,8 +16,7 @@ namespace {
 
 constexpr std::int64_t kDaySeconds = 86400;
 // The account's actual range (7 or 30 days) is known only after login inside the
-// library, which enforces it. Here only offsets beyond the longest range are rejected.
-constexpr int kLongestTimefreeDays = 30;
+// library, which enforces it. Here only offsets beyond kLongestTimefreeDays are rejected.
 
 void validate_selection(const CommandOptions& options) {
   const int selectors = !options.target.empty() + !options.id.empty() + !options.url.empty();

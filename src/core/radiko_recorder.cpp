@@ -193,20 +193,23 @@ class TemporaryOutput {
 
 // Last libav failure on this thread, reported when every source fails.
 thread_local std::string g_last_libav_error;
+enum class SourceFailureKind { other, stream_access };
+thread_local SourceFailureKind g_last_source_failure_kind = SourceFailureKind::other;
 
 std::string av_error_to_string(int errnum) {
   char buf[AV_ERROR_MAX_STRING_SIZE] = {0};
   return av_make_error_string(buf, sizeof(buf), errnum);
 }
 
-bool log_failure(const std::string& message) {
+bool log_failure(const std::string& message, SourceFailureKind kind = SourceFailureKind::other) {
   log_error("libav: " + message);
   g_last_libav_error = message;
+  g_last_source_failure_kind = kind;
   return false;
 }
 
-bool log_failure(const std::string& message, int errnum) {
-  return log_failure(message + ": " + av_error_to_string(errnum));
+bool log_failure(const std::string& message, int errnum, SourceFailureKind kind = SourceFailureKind::other) {
+  return log_failure(message + ": " + av_error_to_string(errnum), kind);
 }
 
 int find_stream_index(const AVFormatContext* input, AVMediaType type) {
@@ -271,7 +274,10 @@ class AudioRemuxer {
       }
       av_packet_unref(packet.get());
     }
-    if (rc != AVERROR_EOF) return log_failure("av_read_frame failed on chunk " + std::to_string(chunk_index), rc);
+    if (rc != AVERROR_EOF) {
+      return log_failure("av_read_frame failed on chunk " + std::to_string(chunk_index), rc,
+          SourceFailureKind::stream_access);
+    }
     return true;
   }
 
@@ -442,10 +448,12 @@ bool record_source(
     InputPtr input;
     int rc = open_input(input, source.chunks[chunk_index].url, &options);
     av_dict_free(&options);
-    if (rc < 0) return log_failure("avformat_open_input failed" + chunk, rc);
+    if (rc < 0) return log_failure("avformat_open_input failed" + chunk, rc, SourceFailureKind::stream_access);
 
     rc = avformat_find_stream_info(input.get(), nullptr);
-    if (rc < 0) return log_failure("avformat_find_stream_info failed" + chunk, rc);
+    if (rc < 0) {
+      return log_failure("avformat_find_stream_info failed" + chunk, rc, SourceFailureKind::stream_access);
+    }
 
     const int audio_index = find_stream_index(input.get(), AVMEDIA_TYPE_AUDIO);
     if (audio_index < 0) return log_failure("audio stream not found" + chunk);
@@ -476,22 +484,27 @@ void record_radiko(
   TemporaryOutput temporary(output_path);
   if (!temporary.valid()) fail("Failed to prepare the recording: " + temporary.error());
 
-  // Suppress libav info logs (e.g., segment opening spam)
-  av_log_set_level(AV_LOG_ERROR);
+  // FFmpeg's log level is process-wide, so it is left to the host (the CLI sets it).
   g_last_libav_error.clear();
+  bool only_stream_access_failures = !stream_plan.sources.empty();
   for (std::size_t source_index = 0; source_index < stream_plan.sources.size(); ++source_index) {
     const auto& source = stream_plan.sources[source_index];
     log_info("libav: trying source " + std::to_string(source_index)
         + " with " + std::to_string(source.chunks.size()) + " chunks");
+    g_last_source_failure_kind = SourceFailureKind::other;
     if (record_source(stream_plan, source, temporary.path(), metadata)) {
       temporary.commit(output_path);
       return;
     }
+    only_stream_access_failures = only_stream_access_failures
+        && g_last_source_failure_kind == SourceFailureKind::stream_access;
     throw_if_cancelled();
     log_warning("libav: source " + std::to_string(source_index) + " failed");
   }
-  fail("Failed to record the broadcast: "
-      + (g_last_libav_error.empty() ? std::string("no stream source is available") : g_last_libav_error));
+  const std::string message = "Failed to record the broadcast: "
+      + (g_last_libav_error.empty() ? std::string("no stream source is available") : g_last_libav_error);
+  if (only_stream_access_failures) throw StreamAccessError(message);
+  fail(message);
 }
 
 } // namespace radicc

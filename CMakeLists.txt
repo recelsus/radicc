@@ -59,7 +59,8 @@ if(RADICC_BUILD_CLI)
   target_link_libraries(radicc_cli PUBLIC radicc::core)
 
   add_executable(radicc src/main.cpp)
-  target_link_libraries(radicc PRIVATE radicc_cli)
+  # main.cpp sets FFmpeg's process-wide log level, which the library leaves alone.
+  target_link_libraries(radicc PRIVATE radicc_cli radicc_ffmpeg)
 endif()
 
 # Build metadata (similar to karing)
@@ -209,6 +210,6 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND RADICC_BUILD_CLI)
     tests/app_tests.cpp
   )
   find_package(Threads REQUIRED)
-  target_link_libraries(radicc_tests PRIVATE radicc_cli Threads::Threads)
+  target_link_libraries(radicc_tests PRIVATE radicc_cli radicc_ffmpeg Threads::Threads)
   add_test(NAME radicc_tests COMMAND radicc_tests)
 endif()

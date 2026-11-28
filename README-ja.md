@@ -69,6 +69,7 @@ radicc::RecordResult result = radicc::record(request);  // または radicc::res
 - 番組は必ず Radiko の番組表で確認し、終了時刻と既定のメタデータを取得します。リクエストの `title`、`artist`、`image_url` を指定すると、ファイル名とタグにはその値を使います。
 - `previous_broadcasts = N`（1〜`radicc::kMaxPreviousBroadcasts`、つまり 30）を指定すると、同じ局・同じ番組表タイトルの N 回前の別放送回を探します。`station_id`／`ft` と `url` のどちらの指定でも使えます。タイトルが変わった回は自動では同一番組と判定できません。
 - ライブラリは環境変数や `.conf` を読みません。保存先と認証情報はリクエストで渡します。認証情報は stdin 経由で `curl` に渡すため、プロセス一覧には出ません。
+- ライブラリは FFmpeg のプロセス全体の設定を変更しません。FFmpeg 自身のメッセージは FFmpeg のロガー（既定では stderr）に出ます。抑えたい場合は、CLI と同じように利用側で `av_log_set_level(AV_LOG_ERROR)` を呼びます。
 - 進行状況は `log` コールバックに（呼び出したスレッドで同期的に）渡されます。未設定なら stderr に出力します。
 - 録音は保存先と同じディレクトリの一時ファイル `.radicc-*.m4a.part` に書き、完了後に正式な名前へ移動します。
 - ライブラリはシグナルを処理しません。SIGINT/SIGTERM で終了するホストは、ハンドラから `radicc::request_cancellation()`（async-signal-safe）を呼べます。実行中の処理は一時ファイルを削除し、ログアウトしてから `RadiccError("Interrupted.")` を投げます。すぐに終了する場合は `radicc::remove_pending_recordings()` を呼びます。取り消しは現在プロセス全体に効きます。リクエスト単位の取り消しは、将来のバージョンで追加するかもしれません。

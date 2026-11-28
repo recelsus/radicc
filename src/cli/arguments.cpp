@@ -162,7 +162,8 @@ void parse_arguments(
       const int maximum = arg.back() == 'd' ? kMaxDaysBack : kMaxWeeksBack;
       if (error != std::errc{} || end != value.data() + value.size()
           || amount < 1 || amount > maximum) {
-        fail("Relative offset must be -1d through -30d or -1w through -4w: " + arg);
+        fail("Relative offset must be -1d through -" + std::to_string(kMaxDaysBack)
+            + "d or -1w through -" + std::to_string(kMaxWeeksBack) + "w: " + arg);
       }
       if (options.previous_broadcasts != 0 || options.days_back != 0 || options.weeks_back != 0) {
         fail("Only one relative offset can be used.");

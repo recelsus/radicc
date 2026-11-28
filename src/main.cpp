@@ -7,6 +7,10 @@
 #include <radicc/cancellation.h>
 #include <radicc/error.h>
 
+extern "C" {
+#include <libavutil/log.h>
+}
+
 #include <csignal>
 #include <exception>
 #include <iostream>
@@ -62,6 +66,9 @@ int print_missing_subcommand(const std::string& program_name) {
 int main(int argc, char* argv[]) {
   using namespace radicc;
   install_signal_handlers();
+  // The library does not change FFmpeg's process-wide log level; the CLI hides its
+  // per-segment info messages and keeps errors.
+  av_log_set_level(AV_LOG_ERROR);
   try {
     const std::string program_name = argc > 0 ? std::string(argv[0]) : std::string("radicc");
     if (argc < 2) return print_missing_subcommand(program_name);

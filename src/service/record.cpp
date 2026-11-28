@@ -6,6 +6,7 @@
 #include "core/radiko_programs.h"
 #include "core/radiko_recorder.h"
 #include "core/radiko_stream.h"
+#include "core/timefree.h"
 #include "core/url_parser.h"
 #include "utils/date.h"
 #include "utils/error.h"
@@ -19,8 +20,8 @@ namespace radicc {
 namespace {
 
 constexpr std::int64_t kDaySeconds = 86400;
-// The longest timefree range of any plan; used when the account's range is unknown.
-constexpr int kLongestTimefreeDays = 30;
+// A failure this soon after the end gets a hint that timefree may not be ready yet.
+constexpr std::int64_t kRecentlyEndedSeconds = 15 * 60;
 
 // Holds an optional Radiko login and logs out when it goes out of scope,
 // including when resolution or recording throws.
@@ -36,7 +37,9 @@ class RadikoSession {
   std::string session_id() const { return login_ ? login_->session_id : std::string(); }
   bool is_areafree() const { return login_ && login_->is_areafree; }
   bool has_account_range() const { return login_ && login_->has_timefree30.has_value(); }
-  int max_timefree_days() const { return login_ && login_->has_timefree30.value_or(false) ? 30 : 7; }
+  int max_timefree_days() const {
+    return login_ && login_->has_timefree30.value_or(false) ? kLongestTimefreeDays : kDefaultTimefreeDays;
+  }
 
  private:
   std::optional<RadikoLoginSession> login_;
@@ -182,7 +185,17 @@ void record_stream(const RecordResult& result, const std::string& output_path, c
       + ", chunks=" + std::to_string(chunk_count));
 
   const RecordingMetadata metadata{result.artist, result.title, result.image_url};
-  record_radiko(*stream_plan, output_path, metadata);
+  try {
+    record_radiko(*stream_plan, output_path, metadata);
+  } catch (const StreamAccessError& error) {
+    // Timefree may need a few minutes to serve audio after a broadcast ends.
+    const std::int64_t since_end = static_cast<std::int64_t>(std::time(nullptr)) - to_unixtime_jst(result.to);
+    if (!cancellation_requested() && since_end >= 0 && since_end < kRecentlyEndedSeconds) {
+      fail(std::string(error.what()) + " The broadcast ended " + std::to_string(since_end / 60)
+          + " minute(s) ago; Radiko may not serve it yet, so try again in a few minutes.");
+    }
+    throw;
+  }
 }
 
 RecordResult run(const RecordRequest& request, bool record_audio) {

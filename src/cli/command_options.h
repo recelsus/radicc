@@ -1,11 +1,14 @@
 #pragma once
 
+#include "core/timefree.h"
+
 #include <string>
 
 namespace radicc {
 
-// Upper bound of -Nd; -Nw is bounded by kMaxWeeksBack and -N by kMaxPreviousBroadcasts.
-constexpr int kMaxDaysBack = 30;
+// Upper bound of -Nd (no broadcast older than the longest timefree range is available);
+// -Nw is bounded by kMaxWeeksBack and -N by kMaxPreviousBroadcasts.
+constexpr int kMaxDaysBack = kLongestTimefreeDays;
 
 struct CommandOptions {
   std::string target;

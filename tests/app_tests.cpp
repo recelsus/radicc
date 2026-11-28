@@ -33,6 +33,10 @@
 
 #include <unistd.h>
 
+extern "C" {
+#include <libavutil/log.h>
+}
+
 namespace {
 
 void require(bool condition) {
@@ -245,12 +249,33 @@ void test_failed_recording_preserves_output() {
   source.chunks.push_back({(output_dir / "missing.aac").string(), 1});
   plan.sources.push_back(std::move(source));
   std::string message;
+  bool stream_access_error = false;
   try {
     radicc::record_radiko(plan, output_path.string(), {});
+  } catch (const radicc::StreamAccessError& error) {
+    stream_access_error = true;
+    message = error.what();
   } catch (const radicc::RadiccError& error) {
     message = error.what();
   }
+  require(stream_access_error);
   require(message.find("Failed to record the broadcast: avformat_open_input failed") != std::string::npos);
+
+  // An unrelated failure from another source must not be labelled as stream access.
+  radicc::RadikoStreamPlan mixed_plan;
+  mixed_plan.sources.emplace_back();
+  mixed_plan.sources.push_back(plan.sources.front());
+  bool mixed_stream_access_error = false;
+  std::string mixed_message;
+  try {
+    radicc::record_radiko(mixed_plan, output_path.string(), {});
+  } catch (const radicc::StreamAccessError& error) {
+    mixed_stream_access_error = true;
+    mixed_message = error.what();
+  } catch (const radicc::RadiccError& error) {
+    mixed_message = error.what();
+  }
+  require(!mixed_stream_access_error && mixed_message.find("Failed to record the broadcast") != std::string::npos);
 
   std::ifstream saved(output_path);
   std::string content;
@@ -269,12 +294,17 @@ void test_failed_recording_preserves_output() {
     std::filesystem::create_directory(locked_dir);
     std::filesystem::permissions(locked_dir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
     std::string prepare_message;
+    bool prepare_stream_access_error = false;
     try {
       radicc::record_radiko(plan, (locked_dir / "new.m4a").string(), {});
+    } catch (const radicc::StreamAccessError& error) {
+      prepare_stream_access_error = true;
+      prepare_message = error.what();
     } catch (const radicc::RadiccError& error) {
       prepare_message = error.what();
     }
     std::filesystem::permissions(locked_dir, std::filesystem::perms::owner_all);
+    require(!prepare_stream_access_error);
     require(prepare_message.find("Failed to prepare the recording: cannot create") != std::string::npos);
     require(std::filesystem::is_empty(locked_dir));
   }
@@ -624,8 +654,11 @@ class FakeSchedules {
   std::set<std::string> failures_;
 };
 
+// Relative to one base date taken once, so that a run crossing midnight JST keeps all
+// fake schedules consistent with each other.
 std::string days_ago(int days) {
-  return radicc::shift_date8(radicc::current_yyyymmdd_jst(), -days);
+  static const std::string base = radicc::current_yyyymmdd_jst();
+  return radicc::shift_date8(base, -days);
 }
 
 bool throws_containing(const std::function<void()>& action, const std::string& text) {
@@ -755,6 +788,7 @@ void test_on_air_broadcast_is_rejected() {
 }
 
 int main() {
+  av_log_set_level(AV_LOG_ERROR);  // keep libav quiet like the CLI
   test_date_arithmetic();
   test_timefree_url();
   test_extract_http_status();
