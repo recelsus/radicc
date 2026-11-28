@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(radicc VERSION 0.1.0 LANGUAGES CXX)
+project(radicc VERSION 0.2.0 LANGUAGES CXX)
 if(PROJECT_IS_TOP_LEVEL)
   include(CTest)
 endif()

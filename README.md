@@ -94,6 +94,8 @@ After a successful login, Radicc checks the `timefreeplus` entitlement in the lo
 
 Put one programme in each `.conf` file under `$XDG_CONFIG_HOME/radicc/`, or `~/.config/radicc/` when `XDG_CONFIG_HOME` is unset. All `.conf` files in that directory are read for `rec -t/-i` and `fetch -t/-i`. The filename is only a human label; lookup uses the `name` or `id` field. Other extensions are ignored.
 
+Copy [`config/program.conf.example`](config/program.conf.example) into that directory with a `.conf` suffix, then replace the sample title and station with values from the Radiko schedule. The `.example` file itself is not loaded. The repository's `config/` directory is for examples and local files; the CLI reads the XDG directory above.
+
 ```text
 # ~/.config/radicc/anything.conf
 name: Program Title
@@ -101,8 +103,8 @@ station: JORF
 id: my-program
 dir: Program Title
 date_offset: 0
-pfm:
-img:
+# pfm: Presenter Name
+# img: https://example.com/cover.jpg
 ```
 
 `name` and `station` are required. `id`, `dir`, `date_offset`, `pfm`, and `img` are optional. `dir` is a subdirectory of the output root; `date_offset` is a non-negative integer that shifts only an automatically generated filename's date. Non-empty `pfm` and `img` values take precedence over programme data. Use `-t "Program Title"` to select by name or `-i my-program` to select by id. Duplicate matches are errors. Blank lines and full-line `#` comments are allowed. Values may be bare or enclosed in matching single or double quotes. Unknown or duplicate keys are errors.

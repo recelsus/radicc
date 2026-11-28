@@ -1,7 +1,7 @@
 #pragma once
 
 #ifndef RADICC_VERSION
-#define RADICC_VERSION "0.1.0"
+#define RADICC_VERSION "0.2.0"
 #endif
 
 #ifndef RADICC_GIT_REV

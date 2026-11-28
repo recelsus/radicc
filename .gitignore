@@ -126,3 +126,10 @@ CPMCache/
 # Local Docker Overrides
 # -----------------------------
 docker/docker-compose.yml
+
+# -----------------------------
+# Local Programme Configs
+# -----------------------------
+# Keep local programme configs private; publish only the format example.
+config/*
+!config/program.conf.example

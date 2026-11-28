@@ -1,0 +1,19 @@
+# Copy this file to $XDG_CONFIG_HOME/radicc/my-program.conf, or to
+# ~/.config/radicc/my-program.conf when XDG_CONFIG_HOME is unset.
+# Only files ending in .conf are loaded. The filename is a human label.
+# name must match the programme title in the Radiko schedule exactly.
+name: Program Title
+station: JORF
+
+# Optional ID for rec -i / fetch -i. It must be unique among your configs.
+id: my-program
+
+# Optional subdirectory beneath -o or RADICC_DIR.
+dir: Program Title
+
+# Shift the date in the generated filename only; this does not select a broadcast.
+date_offset: 0
+
+# Uncomment to override the schedule's performer or cover image.
+# pfm: Presenter Name
+# img: https://example.com/cover.jpg

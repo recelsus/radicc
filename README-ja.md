@@ -94,6 +94,8 @@ export RADICC_DIR="$HOME/Radiko/"
 
 `$XDG_CONFIG_HOME/radicc/`、`XDG_CONFIG_HOME` 未設定時は `~/.config/radicc/` に、番組ごとの `.conf` ファイルを置きます。`rec -t/-i` と `fetch -t/-i` はディレクトリ直下の `.conf` をすべて読みます。ファイル名は人間向けの目印で、検索には使いません。その他の拡張子は無視します。
 
+[`config/program.conf.example`](config/program.conf.example) をそのディレクトリへ `.conf` の名前でコピーし、番組名と放送局を Radiko の番組表に合わせて変更してください。`.example` 自体は読み込まれません。リポジトリ内の `config/` はサンプルやローカルファイル用で、CLI が読むのは上記の XDG ディレクトリです。
+
 ```text
 # ~/.config/radicc/anything.conf
 name: Program Title
@@ -101,8 +103,8 @@ station: JORF
 id: my-program
 dir: Program Title
 date_offset: 0
-pfm:
-img:
+# pfm: Presenter Name
+# img: https://example.com/cover.jpg
 ```
 
 必須項目は `name` と `station` です。任意項目は `id`、`dir`、`date_offset`、`pfm`、`img` です。`dir` は保存先のサブディレクトリ、`date_offset` は 0 以上の整数で自動生成するファイル名の日付のみを補正します。空でない `pfm` と `img` は番組表から取得した値より優先します。`-t "Program Title"` で名前、`-i my-program` で ID を指定します。複数の設定が一致した場合はエラーです。空行と行頭 `#` のコメントを使用できます。値は引用符なし、または対応する一重・二重引用符で囲めます。不明なキーや重複したキーはエラーです。
