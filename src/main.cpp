@@ -2,6 +2,7 @@
 #include "cli/command_options.h"
 #include "cli/list_command.h"
 #include "cli/record_command.h"
+#include "cli/schedule_command.h"
 #include "version.h"
 
 #include <radicc/cancellation.h>
@@ -52,11 +53,12 @@ int finish(int exit_code) {
 }
 
 int print_missing_subcommand(const std::string& program_name) {
-  std::cerr << "Subcommand is required. Use one of: rec, fetch, list.\n";
+  std::cerr << "Subcommand is required. Use one of: rec, fetch, list, schedule.\n";
   std::cerr << "Examples:\n";
   std::cerr << "  " << program_name << " rec --url 'https://radiko.jp/#!/ts/JORF/20260322003000'\n";
   std::cerr << "  " << program_name << " fetch -i karin-zatsudan\n";
-  std::cerr << "  " << program_name << " list --station-id JORF\n";
+  std::cerr << "  " << program_name << " list\n";
+  std::cerr << "  " << program_name << " schedule --station-id JORF\n";
   std::cerr << "Run `" << program_name << " --help` for more information.\n";
   return 1;
 }
@@ -82,7 +84,7 @@ int main(int argc, char* argv[]) {
       std::cout << "radicc " << RADICC_VERSION << " (" << RADICC_GIT_REV << ")\n";
       return 0;
     }
-    if (command != "rec" && command != "fetch" && command != "list") {
+    if (command != "rec" && command != "fetch" && command != "list" && command != "schedule") {
       std::cerr << "Error: unknown command '" << command << "'.\n";
       std::cerr << "Try --help for usage.\n";
       return 1;
@@ -93,6 +95,7 @@ int main(int argc, char* argv[]) {
     parse_arguments(program_name, command, argc, argv, 2, options);
 
     if (command == "list") return finish(run_list_command(options));
+    if (command == "schedule") return finish(run_schedule_command(options));
     return finish(run_record_command(options));
   } catch (const RadiccError& error) {
     std::cerr << "Error: " << error.what() << std::endl;

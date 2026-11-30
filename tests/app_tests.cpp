@@ -1,5 +1,6 @@
 #include "core/output_path.h"
 #include "cli/record_resolver.h"
+#include "cli/list_command.h"
 #include "cli/program_config.h"
 #include "core/cancellation.h"
 #include "core/radiko_auth.h"
@@ -413,67 +414,6 @@ void test_program_configs() {
   std::filesystem::remove_all(config_dir);
 }
 
-void test_week_offset_selection() {
-  std::vector<radicc::ProgramEventInfo> programs;
-  auto add_program = [&](const std::string& title, const std::string& ft, const std::string& to) {
-    radicc::ProgramEventInfo program;
-    program.title = title;
-    program.ft = ft;
-    program.to = to;
-    programs.push_back(program);
-  };
-  add_program("Weekly Show", "20261120180000", "20261120183000");
-  add_program("Weekly Show", "20261113193000", "20261113200000");
-  add_program("Another Show", "20261106180000", "20261106183000");
-  add_program("Weekly Show", "20261030180000", "20261030183000");
-
-  const auto one_week = radicc::select_program_weeks_before(
-      programs, "Weekly Show", "20261127180000", 1);
-  require(one_week && one_week->ft == "20261120180000");
-  const auto two_weeks = radicc::select_program_weeks_before(
-      programs, "Weekly Show", "20261127180000", 2);
-  require(two_weeks && two_weeks->ft == "20261113193000");
-  require(!radicc::select_program_weeks_before(programs, "Weekly Show", "20261127180000", 3));
-  const auto four_weeks = radicc::select_program_weeks_before(
-      programs, "Weekly Show", "20261127180000", 4);
-  require(four_weeks && four_weeks->ft == "20261030180000");
-  require(!radicc::select_program_weeks_before(programs, "Weekly Show", "20261127180000", 5));
-  require(radicc::weeks_before_unixtime("20261127180000", 1)
-      == radicc::to_unixtime_jst("20261120180000"));
-  require(radicc::weeks_before_unixtime("20261127180000", 0) < 0);
-  require(radicc::weeks_before_unixtime("invalid", 1) < 0);
-}
-
-void test_day_offset_selection() {
-  std::vector<radicc::ProgramEventInfo> programs;
-  auto add_program = [&](const std::string& title, const std::string& ft, const std::string& to) {
-    radicc::ProgramEventInfo program;
-    program.title = title;
-    program.ft = ft;
-    program.to = to;
-    programs.push_back(program);
-  };
-  add_program("Daily Show", "20261128190000", "20261128200000");
-  add_program("Daily Show", "20261127180000", "20261127190000");
-  add_program("Daily Show", "20261126180000", "20261126190000");
-  add_program("Another Show", "20261128180000", "20261128190000");
-
-  const auto one_day = radicc::select_program_days_before(
-      programs, "Daily Show", "20261129180000", 1);
-  require(one_day && one_day->ft == "20261128190000");
-  const auto two_days = radicc::select_program_days_before(
-      programs, "Daily Show", "20261129180000", 2);
-  require(two_days && two_days->ft == "20261127180000");
-  require(!radicc::select_program_days_before(programs, "Daily Show", "20261129180000", 4));
-  require(!radicc::select_program_days_before(programs, "Daily Show", "20261129180000", 0));
-  radicc::ProgramEventInfo late_show;
-  late_show.title = "Late Show";
-  late_show.ft = "20261128003000";
-  late_show.to = "20261128010000";
-  const auto midnight = radicc::select_program_days_before({late_show}, "Late Show", "20261129003000", 1);
-  require(midnight && midnight->ft == "20261128003000");
-}
-
 void test_previous_broadcast_selection() {
   const auto parsed = radicc::parse_programs_from_xml(
       "<radiko><prog id=\"broadcast-1\" ft=\"20261128190000\" to=\"20261128200000\">"
@@ -514,14 +454,6 @@ void test_previous_broadcast_selection() {
   oldest.ft = "20261127190000";
   oldest.to = "20261127200000";
   require(!radicc::select_previous_program(programs, oldest, 1));
-}
-
-void test_timefree_range() {
-  const auto now = static_cast<std::time_t>(radicc::to_unixtime_jst("20261127000000"));
-  require(radicc::is_week_offset_outside_timefree_range("20261122003000", 1, 7, now));
-  require(!radicc::is_week_offset_outside_timefree_range("20261122003000", 3, 30, now));
-  require(radicc::is_week_offset_outside_timefree_range("20261122003000", 4, 30, now));
-
 }
 
 // The public API: requests are validated before any network access, and messages go to
@@ -597,9 +529,6 @@ void test_cli_request_selection() {
   const auto request = radicc::build_record_request(url_mode);
   require(request.url == url_mode.url && request.output_dir == "out" && request.filename == "x");
   require(request.station_id.empty() && request.ft.empty());
-  url_mode.days_back = 1;
-  require(throws_radicc_error([&] { radicc::build_record_request(url_mode); }));
-  url_mode.days_back = 0;
   url_mode.previous_broadcasts = 30;
   require(radicc::build_record_request(url_mode).previous_broadcasts == 30);
   url_mode.url.clear();
@@ -635,22 +564,24 @@ radicc::CommandOptions parse(const std::string& command, std::vector<std::string
 }
 
 void test_arguments() {
-  const auto rec = parse("rec", {"-i", "one", "-2w", "--date-offset", "1", "--json"});
-  require(rec.id == "one" && rec.weeks_back == 2 && rec.date_offset == 1 && rec.date_offset_set && rec.json_output);
-  const auto rec_day = parse("rec", {"-i", "one", "-1d", "--date-offset", "2"});
-  require(rec_day.days_back == 1 && rec_day.weeks_back == 0 && rec_day.date_offset == 2);
-  const auto list = parse("list", {"--station-id", "JORF", "--date", "20260322"});
-  require(list.station_id == "JORF" && list.date == "20260322");
-  const auto list_relative = parse("list", {"--station-id", "JORF", "--date", "20260322", "-1w"});
-  require(list_relative.date == "20260322" && list_relative.weeks_back == 1);
-  require(radicc::shift_date8(list_relative.date, -list_relative.weeks_back * 7) == "20260315");
+  const auto rec = parse("rec", {"-i", "one", "-2", "--date-offset", "1", "--json"});
+  require(rec.id == "one" && rec.previous_broadcasts == 2 && rec.date_offset == 1
+      && rec.date_offset_set && rec.json_output);
+  const auto rec_with_name = parse("rec", {"-t", "Programme", "-1", "--date-offset", "2"});
+  require(rec_with_name.previous_broadcasts == 1 && rec_with_name.date_offset == 2);
+  require(parse("list", {"--json"}).json_output);
+  const auto schedule = parse("schedule", {"--station-id", "JORF", "--date", "20260322"});
+  require(schedule.station_id == "JORF" && schedule.date == "20260322");
+  const auto schedule_relative = parse("schedule", {"--station-id", "JORF", "--date", "20260322", "-7"});
+  require(schedule_relative.date == "20260322" && schedule_relative.schedule_days_back == 7);
+  require(radicc::shift_date8(schedule_relative.date, -schedule_relative.schedule_days_back) == "20260315");
 
   require(throws_radicc_error([] { parse("rec", {"-i"}); }));
   require(throws_radicc_error([] { parse("rec", {"--date-offset", "-1"}); }));
   require(throws_radicc_error([] { parse("rec", {"--date-offset", "1x"}); }));
-  require(throws_radicc_error([] { parse("rec", {"-1w", "-2w"}); }));
-  require(throws_radicc_error([] { parse("rec", {"-1d", "-1w"}); }));
-  require(throws_radicc_error([] { parse("rec", {"-1", "-1d"}); }));
+  require(throws_radicc_error([] { parse("rec", {"-1", "-2"}); }));
+  require(throws_radicc_error([] { parse("rec", {"-1d"}); }));
+  require(throws_radicc_error([] { parse("rec", {"-1w"}); }));
   require(parse("fetch", {"--url", "https://radiko.jp/#!/ts/JORF/20261129190000", "-1"})
       .previous_broadcasts == 1);
   require(parse("fetch", {"--url", "https://radiko.jp/#!/ts/JORF/20261129190000", "-30"})
@@ -668,12 +599,34 @@ void test_arguments() {
     require(unknown_message.find("Invalid argument") != std::string::npos);
   }
   require(throws_radicc_error([] { parse("fetch", {"--url", "url", "-2", "-3"}); }));
-  require(throws_radicc_error([] { parse("list", {"-31d"}); }));
-  require(throws_radicc_error([] { parse("list", {"-5w"}); }));
+  require(throws_radicc_error([] { parse("schedule", {"-31"}); }));
+  require(throws_radicc_error([] { parse("schedule", {"-7", "-1"}); }));
+  require(throws_radicc_error([] { parse("schedule", {"-1w"}); }));
   require(throws_radicc_error([] { parse("rec", {"--station-id", "JORF"}); }));
   require(throws_radicc_error([] { parse("list", {"-t", "Programme"}); }));
-  require(parse("list", {"--station-id", "JORF", "-1d"}).days_back == 1);
+  require(throws_radicc_error([] { parse("list", {"--station-id", "JORF"}); }));
+  require(throws_radicc_error([] { parse("list", {"-1"}); }));
+  require(parse("schedule", {"--station-id", "JORF", "-1"}).schedule_days_back == 1);
   require(throws_radicc_error([] { parse("fetch", {"--bogus"}); }));
+}
+
+void test_weekly_broadcast_slots() {
+  radicc::ProgramConfig config;
+  config.name = "A&amp;B";
+  radicc::ProgramEventInfo tuesday;
+  tuesday.title = "A&B";
+  tuesday.ft = "20261124180000";
+  radicc::ProgramEventInfo sunday = tuesday;
+  sunday.ft = "20261129003000";
+  radicc::ProgramEventInfo saturday = tuesday;
+  saturday.ft = "20261128050000";
+  radicc::ProgramEventInfo other = tuesday;
+  other.title = "Another programme";
+  const auto slots = radicc::weekly_broadcast_slots(config, {sunday, tuesday, tuesday, saturday, other});
+  require(slots.size() == 3);
+  require(slots[0].weekday == "Tue" && slots[0].time == "18:00");
+  require(slots[1].weekday == "Sat" && slots[1].time == "05:00");
+  require(slots[2].weekday == "Sat" && slots[2].time == "24:30");
 }
 
 }  // namespace
@@ -722,6 +675,33 @@ std::string days_ago(int days) {
   return radicc::shift_date8(base, -days);
 }
 
+void test_configured_previous_broadcast() {
+  FakeSchedules fake;
+  fake.add(FakeSchedules::weekly(), "latest", "Show", days_ago(1) + "190000", days_ago(1) + "200000");
+  fake.add(FakeSchedules::weekly(), "previous", "Show", days_ago(2) + "190000", days_ago(2) + "200000");
+
+  const auto config_root = std::filesystem::temp_directory_path()
+      / ("radicc-previous-config-" + std::to_string(std::random_device{}()));
+  std::filesystem::create_directories(config_root / "radicc");
+  std::ofstream(config_root / "radicc" / "show.conf") << "name: Show\nstation: TEST\nid: show\n";
+  const char* original_xdg = std::getenv("XDG_CONFIG_HOME");
+  const std::string saved_xdg = original_xdg ? original_xdg : "";
+  const bool had_xdg = original_xdg != nullptr;
+  require(setenv("XDG_CONFIG_HOME", config_root.string().c_str(), 1) == 0);
+
+  auto options = parse("fetch", {"-i", "show", "-1"});
+  options.fetch_only = true;
+  const auto request = radicc::build_record_request(options);
+  if (had_xdg) setenv("XDG_CONFIG_HOME", saved_xdg.c_str(), 1);
+  else unsetenv("XDG_CONFIG_HOME");
+  std::filesystem::remove_all(config_root);
+
+  require(request.station_id == "TEST" && request.ft == days_ago(1) + "190000");
+  require(request.previous_broadcasts == 1);
+  const auto result = radicc::resolve(request);
+  require(result.ft == days_ago(2) + "190000");
+}
+
 bool throws_containing(const std::function<void()>& action, const std::string& text) {
   try {
     action();
@@ -746,7 +726,7 @@ void test_merge_programs() {
   require(programs[0].image_url == "https://example.com/a.png");
 }
 
-// FIX A: a schedule that could not be fetched must not be skipped while counting.
+// An unavailable schedule must not be skipped while counting earlier broadcasts.
 void test_previous_search_with_missing_schedules() {
   const std::string d0 = days_ago(10), d1 = days_ago(11), d2 = days_ago(12);
   {
@@ -819,21 +799,7 @@ void test_previous_search_outcomes() {
   }
 }
 
-// FIX A for -Nw and -Nd: the nearest candidate is not trusted when a schedule is missing.
-void test_relative_search_with_missing_schedules() {
-  const std::string latest = days_ago(1) + "190000";
-  FakeSchedules fake;
-  for (int day : {7, 9}) fake.add(FakeSchedules::daily(days_ago(day)), "d" + std::to_string(day), "Daily",
-      days_ago(day) + "190000", days_ago(day) + "200000");
-  fake.fail(FakeSchedules::daily(days_ago(8)));
-  require(throws_radicc_error([&] { radicc::find_program_weeks_before("TEST", "Daily", latest, 1); }));
-
-  fake.add(FakeSchedules::daily(days_ago(2)), "d2", "Daily", days_ago(2) + "190000", days_ago(2) + "200000");
-  fake.fail(FakeSchedules::daily(days_ago(3)));
-  require(throws_radicc_error([&] { radicc::find_program_days_before("TEST", "Daily", latest, 1); }));
-}
-
-// FIX B: a broadcast that is still on air is rejected.
+// A broadcast that is still on air cannot be resolved for recording.
 void test_on_air_broadcast_is_rejected() {
   const std::int64_t now = std::time(nullptr);
   const std::string ft = radicc::from_unixtime_jst(now - 600);
@@ -865,18 +831,16 @@ int main() {
   test_failed_recording_preserves_output();
   test_timefree_playlist_check();
   test_program_configs();
-  test_week_offset_selection();
-  test_day_offset_selection();
   test_previous_broadcast_selection();
   test_merge_programs();
   test_previous_search_with_missing_schedules();
   test_previous_search_outcomes();
-  test_relative_search_with_missing_schedules();
+  test_configured_previous_broadcast();
   test_on_air_broadcast_is_rejected();
-  test_timefree_range();
   test_record_request_validation();
   test_cli_request_selection();
   test_timefree_entitlement_parsing();
   test_arguments();
+  test_weekly_broadcast_slots();
   return 0;
 }

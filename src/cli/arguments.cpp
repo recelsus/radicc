@@ -26,14 +26,10 @@ void show_usage(const std::string& program_name, const std::string& command) {
         << "  -t, --target <name>       Select by the name in a programme .conf file\n"
         << "  -i, --id <id>             Select by the id in a programme .conf file\n"
         << "  -u, --url <url>           Use a Radiko timeshift URL; no .conf is read\n"
-        << "      -N                    With --url, select the Nth (1-30) previous broadcast\n"
-        << "                            with the same title\n"
-        << "      -Nd                   With -t or -i, select N days (1-30) before the\n"
-        << "                            latest completed episode\n"
-        << "      -Nw                   With -t or -i, select N weeks (1-4) before the\n"
-        << "                            latest completed episode\n"
+        << "      -N                    Select the Nth (1-30) previous broadcast at the\n"
+        << "                            same station with the same schedule title\n"
         << "\nOutput:\n"
-        << "  -o, --output <dir>        Output directory; overrides RADICC_DIR\n"
+        << "  -o, --output <dir>        Output directory; overrides config dir and RADICC_DIR\n"
         << "  -f, --filename <name>    Set filename; .m4a is added if omitted\n"
         << "                             (a path or another extension is rejected)\n"
         << "      --date-offset <days>  Move the generated filename date back by days\n"
@@ -52,10 +48,10 @@ void show_usage(const std::string& program_name, const std::string& command) {
         << "  The application does not read env or .env files.\n"
         << "\nExamples:\n"
         << "  " << program_name << " " << command << " -i my-program\n"
-        << "  " << program_name << " " << command << " -i my-program -1d\n"
+        << "  " << program_name << " " << command << " -i my-program -1\n"
         << "  " << program_name << " " << command
         << " -u 'https://radiko.jp/#!/ts/JORF/20260322003000' -2\n"
-        << "  " << program_name << " " << command << " -t 'Program Title' -1w\n"
+        << "  " << program_name << " " << command << " -t 'Program Title' -2\n"
         << "  " << program_name << " " << command
         << " -u 'https://radiko.jp/#!/ts/JORF/20260322003000'"
         << " -o ./recordings -f episode.m4a\n";
@@ -64,20 +60,34 @@ void show_usage(const std::string& program_name, const std::string& command) {
 
   if (command == "list") {
     std::cout
-        << "Usage: " << program_name << " list --station-id <id> [options]\n\n"
+        << "Usage: " << program_name << " list [--json]\n\n"
+        << "List configured programmes as Station, Name, Time (JST), ID.\n"
+        << "Times come from Radiko's public weekly schedule; one request is made per station.\n"
+        << "A missing programme has a blank time; an unavailable schedule is labelled.\n"
+        << "\nOptions:\n"
+        << "      --json                Print a JSON array on stdout\n"
+        << "  -h, --help                Show this help\n"
+        << "\nExamples:\n"
+        << "  " << program_name << " list\n"
+        << "  " << program_name << " list --json\n";
+    return;
+  }
+
+  if (command == "schedule") {
+    std::cout
+        << "Usage: " << program_name << " schedule --station-id <id> [options]\n\n"
         << "Show a station's schedule and timeshift URLs.\n"
         << "\nOptions:\n"
         << "      --station-id <id>     Radiko station ID (required)\n"
         << "      --date <YYYYMMDD>     Schedule date in JST (default: today)\n"
-        << "      -Nd                   List N days (1-30) before --date or today (JST)\n"
-        << "      -Nw                   List N weeks (1-4) before --date or today (JST)\n"
+        << "      -N                    List N days (1-30) before --date or today (JST)\n"
         << "      --json                Print a JSON array on stdout\n"
         << "  -h, --help                Show this help\n"
         << "\nRelative offsets use --date as their base, or today when --date is absent.\n"
         << "Without either, adjacent dates are tried if today is empty.\n"
         << "\nExamples:\n"
-        << "  " << program_name << " list --station-id JORF\n"
-        << "  " << program_name << " list --station-id JORF --date 20260322 -1w --json\n";
+        << "  " << program_name << " schedule --station-id JORF\n"
+        << "  " << program_name << " schedule --station-id JORF --date 20260322 -7 --json\n";
     return;
   }
 
@@ -87,15 +97,17 @@ void show_usage(const std::string& program_name, const std::string& command) {
       << "\nCommands:\n"
       << "  rec      Record a broadcast as an m4a file\n"
       << "  fetch    Resolve programme details without recording\n"
-      << "  list     Show a station's schedule and timeshift URLs\n"
+      << "  list     List configured programmes and weekly broadcast times\n"
+      << "  schedule Show a station's schedule and timeshift URLs\n"
       << "\nTop-level options:\n"
       << "  -h, --help     Show this help\n"
       << "  -v, --version  Show the version\n"
       << "\n"
       << "Examples:\n"
       << "  " << program_name << " rec -i my-program\n"
-      << "  " << program_name << " fetch -t 'Program Title' -1w --json\n"
-      << "  " << program_name << " list --station-id JORF --date 20260322\n"
+      << "  " << program_name << " fetch -t 'Program Title' -1 --json\n"
+      << "  " << program_name << " list\n"
+      << "  " << program_name << " schedule --station-id JORF --date 20260322\n"
       << "\n"
       << "Run `" << program_name << " <command> --help` for detailed options.\n";
 }
@@ -107,7 +119,8 @@ void parse_arguments(
     char* argv[],
     int start_index,
     CommandOptions& options) {
-  const bool is_list = command == "list";
+  const bool is_schedule = command == "schedule";
+  const bool is_record = command == "rec" || command == "fetch";
   for (int i = start_index; i < argc; ++i) {
     const std::string arg = argv[i];
     const auto next_value = [&]() -> std::string {
@@ -124,28 +137,28 @@ void parse_arguments(
     } else if (arg == "--json") {
       options.json_output = true;
     } else if (arg == "--station-id") {
-      require_command(is_list);
+      require_command(is_schedule);
       options.station_id = next_value();
     } else if (arg == "--date") {
-      require_command(is_list);
+      require_command(is_schedule);
       options.date = next_value();
     } else if (arg == "--target" || arg == "-t") {
-      require_command(!is_list);
+      require_command(is_record);
       options.target = next_value();
     } else if (arg == "--id" || arg == "-i") {
-      require_command(!is_list);
+      require_command(is_record);
       options.id = next_value();
     } else if (arg == "--url" || arg == "-u") {
-      require_command(!is_list);
+      require_command(is_record);
       options.url = next_value();
     } else if (arg == "--output" || arg == "-o") {
-      require_command(!is_list);
+      require_command(is_record);
       options.output = next_value();
     } else if (arg == "--filename" || arg == "-f") {
-      require_command(!is_list);
+      require_command(is_record);
       options.filename = next_value();
     } else if (arg == "--date-offset") {
-      require_command(!is_list);
+      require_command(is_record);
       const std::string value = next_value();
       int offset = 0;
       const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), offset);
@@ -154,36 +167,21 @@ void parse_arguments(
       }
       options.date_offset = offset;
       options.date_offset_set = true;
-    } else if (arg.size() >= 3 && arg[0] == '-' && std::isdigit(static_cast<unsigned char>(arg[1]))
-        && (arg.back() == 'd' || arg.back() == 'w')) {
-      const std::string value = arg.substr(1, arg.size() - 2);
-      int amount = 0;
-      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), amount);
-      const int maximum = arg.back() == 'd' ? kMaxDaysBack : kMaxWeeksBack;
-      if (error != std::errc{} || end != value.data() + value.size()
-          || amount < 1 || amount > maximum) {
-        fail("Relative offset must be -1d through -" + std::to_string(kMaxDaysBack)
-            + "d or -1w through -" + std::to_string(kMaxWeeksBack) + "w: " + arg);
-      }
-      if (options.previous_broadcasts != 0 || options.days_back != 0 || options.weeks_back != 0) {
-        fail("Only one relative offset can be used.");
-      }
-      if (arg.back() == 'd') options.days_back = amount;
-      else options.weeks_back = amount;
     } else if (arg.size() >= 2 && arg.front() == '-'
         && std::all_of(arg.begin() + 1, arg.end(), [](unsigned char c) { return std::isdigit(c); })) {
-      require_command(!is_list);
+      require_command(is_record || is_schedule);
       int amount = 0;
       const auto [end, error] = std::from_chars(arg.data() + 1, arg.data() + arg.size(), amount);
-      if (error != std::errc{} || end != arg.data() + arg.size()
-          || amount < 1 || amount > kMaxPreviousBroadcasts) {
-        fail("Previous broadcast count must be -1 through -"
-            + std::to_string(kMaxPreviousBroadcasts) + ": " + arg);
+      const int maximum = is_schedule ? kMaxScheduleDaysBack : kMaxPreviousBroadcasts;
+      if (error != std::errc{} || end != arg.data() + arg.size() || amount < 1 || amount > maximum) {
+        fail(std::string(is_schedule ? "Schedule day offset" : "Previous broadcast count")
+            + " must be -1 through -" + std::to_string(maximum) + ": " + arg);
       }
-      if (options.previous_broadcasts != 0 || options.days_back != 0 || options.weeks_back != 0) {
+      if (options.previous_broadcasts != 0 || options.schedule_days_back != 0) {
         fail("Only one relative offset can be used.");
       }
-      options.previous_broadcasts = amount;
+      if (is_schedule) options.schedule_days_back = amount;
+      else options.previous_broadcasts = amount;
     } else {
       fail("Invalid argument: " + arg + ". Try --help for usage.");
     }

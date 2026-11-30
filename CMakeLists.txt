@@ -51,6 +51,7 @@ if(RADICC_BUILD_CLI)
     src/cli/arguments.cpp
     src/cli/environment.cpp
     src/cli/list_command.cpp
+    src/cli/schedule_command.cpp
     src/cli/program_config.cpp
     src/cli/record_command.cpp
     src/cli/record_resolver.cpp
@@ -96,6 +97,9 @@ endif()
 # Install rules
 if(PROJECT_IS_TOP_LEVEL AND RADICC_BUILD_CLI)
   install(TARGETS radicc RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(FILES completions/radicc.bash
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/bash-completion/completions
+    RENAME radicc)
   install(FILES LICENSE README.md README-ja.md THIRD_PARTY_NOTICES.md
     DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/radicc)
 endif()
@@ -212,4 +216,10 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND RADICC_BUILD_CLI)
   find_package(Threads REQUIRED)
   target_link_libraries(radicc_tests PRIVATE radicc_cli radicc_ffmpeg Threads::Threads)
   add_test(NAME radicc_tests COMMAND radicc_tests)
+  find_program(RADICC_BASH_EXECUTABLE bash)
+  if (RADICC_BASH_EXECUTABLE)
+    add_test(NAME radicc_completion_tests
+      COMMAND ${RADICC_BASH_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/completion_tests.bash
+        ${PROJECT_SOURCE_DIR}/completions/radicc.bash)
+  endif()
 endif()
